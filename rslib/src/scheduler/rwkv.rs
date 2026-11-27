@@ -525,13 +525,29 @@ impl Collection {
         let configs_by_id = self.storage.get_deck_config_map()?;
         let enabled_deck_ids = (!input.include_disabled_decks)
             .then(|| rwkv_enabled_deck_ids(&decks_by_id, &configs_by_id));
-        let (searched_cards, cards) = self
+        let suspended_filter = if input.include_new_cards {
+            crate::storage::card::learnable::learnable_suspended_filter(
+                deck_ids.iter().copied(),
+                &decks_by_id,
+                &configs_by_id,
+                timing,
+            )
+        } else {
+            None
+        };
+        let (searched_cards, mut cards) = self
             .storage
             .rwkv_review_input_candidate_cards_for_deck_review_queue(
                 &deck_ids,
                 enabled_deck_ids.as_ref(),
                 input.include_new_cards,
+                suspended_filter.as_deref(),
             )?;
+        for card in &mut cards {
+            if card.queue == CardQueue::Suspended {
+                card.restore_queue_from_type();
+            }
+        }
         let mut response = self.rwkv_review_input_rows_from_cards(
             cards,
             timing,
@@ -634,6 +650,7 @@ impl Collection {
                     current_elapsed_since_secs: partial.state.elapsed_since.map(|time| time.0),
                     remaining_steps: Some(partial.card.remaining_steps()),
                     in_filtered_deck: partial.card.original_deck_id.0 != 0,
+                    review_step_due_secs: partial.card.review_step_due_at().map(|due| due.0),
                     target_retention: valid_rwkv_target_retention(
                         addon_targets
                             .get(&partial.card.id)
@@ -675,7 +692,13 @@ impl Collection {
         include_suspended_review: bool,
         first_review_elapsed_from_card_creation: bool,
     ) -> Result<Option<RwkvReviewInputState>> {
-        match (card.ctype, card.queue) {
+        let phase_queue = if card.queue == CardQueue::Review && card.review_step_due_at().is_some()
+        {
+            CardQueue::Learn
+        } else {
+            card.queue
+        };
+        match (card.ctype, phase_queue) {
             (CardType::New, CardQueue::New) => {
                 let elapsed_since =
                     first_review_elapsed_from_card_creation.then(|| card.id.as_secs());
@@ -927,6 +950,7 @@ pub(crate) struct RwkvReviewCandidateMetadata {
     pub(crate) current_deck_id: DeckId,
     pub(crate) source_deck_id: DeckId,
     pub(crate) fsrs_due_today: bool,
+    pub(crate) review_step_due: Option<bool>,
 }
 
 pub(crate) fn rwkv_review_candidate_metadata(
@@ -946,6 +970,11 @@ pub(crate) fn rwkv_review_candidate_metadata(
             continue;
         }
 
+        let review_step_due = if card.is_filtered() {
+            None
+        } else {
+            card.review_step_due_at().map(|due| due <= timing.now)
+        };
         let partial = RwkvReviewCandidatePartial {
             reviewed_today: card_reviewed_today(&card, timing),
             elapsed_secs_since_last_review: card
@@ -953,7 +982,8 @@ pub(crate) fn rwkv_review_candidate_metadata(
                 .map(|last_review_time| timing.now.elapsed_secs_since_clamped(last_review_time)),
             current_deck_id: card.deck_id,
             source_deck_id: card.original_deck_id.or(card.deck_id),
-            fsrs_due_today: card.due <= timing.days_elapsed as i32,
+            fsrs_due_today: review_step_due.unwrap_or(card.due <= timing.days_elapsed as i32),
+            review_step_due,
         };
         if let Some(desired_retention) = card_desired_retention(&card) {
             metadata.insert(
@@ -1068,11 +1098,17 @@ fn rwkv_review_score_eligibility_inner(
         RwkvReviewTarget::Ignore => false,
     };
 
-    if !score.is_finite()
-        || score_above_target
-        || (metadata.reviewed_today && !metadata.same_day_review_allowed)
-    {
-        return RwkvReviewScoreEligibility::Blocked;
+    match metadata.review_step_due {
+        Some(false) => return RwkvReviewScoreEligibility::Blocked,
+        Some(true) => {}
+        None => {
+            if !score.is_finite()
+                || score_above_target
+                || (metadata.reviewed_today && !metadata.same_day_review_allowed)
+            {
+                return RwkvReviewScoreEligibility::Blocked;
+            }
+        }
     }
 
     rwkv_repeat_spacing_eligibility(
@@ -1121,6 +1157,7 @@ struct RwkvReviewCandidatePartial {
     current_deck_id: DeckId,
     source_deck_id: DeckId,
     fsrs_due_today: bool,
+    review_step_due: Option<bool>,
 }
 
 impl RwkvReviewCandidatePartial {
@@ -1137,6 +1174,7 @@ impl RwkvReviewCandidatePartial {
             current_deck_id: self.current_deck_id,
             source_deck_id: self.source_deck_id,
             fsrs_due_today: self.fsrs_due_today,
+            review_step_due: self.review_step_due,
         }
     }
 }
@@ -1188,7 +1226,7 @@ fn rwkv_home_deck_stable_preset_id(
     let config_id = deck.config_id().or_invalid("home deck is filtered")?;
     let config = configs_by_id.get(&config_id).or_not_found(config_id)?;
     rwkv_stable_preset_id(
-        &FsrsPreset::from_deck_config(config, deck)?.id,
+        &FsrsPreset::from_deck_config(config, Some(deck))?.id,
         stable_preset_ids,
     )
 }

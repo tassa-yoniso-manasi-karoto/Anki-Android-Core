@@ -33,6 +33,57 @@ repeated here unless they materially affect a fork feature.
 
 ## Unreleased
 
+Changes since [build 115](https://github.com/JSchoreels/anki/releases/tag/26.09.4%2Bfsrs7.build.115). The application version remains `26.09.4+fsrs7`.
+
+### User facing changes
+
+#### New Features
+
+- **Preview a study session while editing Deck Options.** See cards from the selected deck, their positions, and why they were chosen or postponed. Try the same settings on a 120-card example or a learning-steps example. Learning and Reviews group related controls together. The Classic view switch applies to all decks in the profile.
+- **Study suspended cards under your daily new-card limit.** In Learning, choose Suspended before New, New before Suspended, or Mix new and suspended cards. In Classic view, use **Include suspended cards in the learnable pool** under Daily Limits. Answering a suspended card unsuspends it and resumes its existing schedule.
+- **Gather new cards by a note field.** In Learning, or Display Order in Classic view, choose a field and ascending or descending order. Numbers sort by value. Mixed ranks ordinary new and suspended cards together. Either “before” option ranks by field within each group.
+- **Set Easy Days in 25% increments.** Seven weekday sliders let you target 0%, 25%, 50%, 75%, or 100% of a normal review load.
+
+- **Explore recall by answer time.** Card Info estimates the chance of answering within 2, 4, 6, 8, 10, 15, 20 and 30 seconds if you press Good. Its graph shows the chance of recalling within each time limit (Hard, Good or Easy), alongside the chances of Good or better and Easy. The estimates are available when the Small Curve model is active and the card was last reviewed on an earlier day.
+
+#### Fixes
+
+- **See which daily limit postponed a card.** Session Preview shows how many reviews, learning steps and new-card slots are queued. It identifies the limit that held a card back and keeps three-digit positions on one line.
+- **Keep RWKV due totals consistent when returning to the deck list.** The list waits for the reviewer’s background queue refresh before calculating how many reviews are due before daily limits.
+- **Stop showing the due-date count in place of an RWKV count.** When RWKV-Instant counts cannot be computed for a deck, the deck list now shows `?` with a tooltip giving the due-date count, instead of presenting that count as the RWKV one. A failure in one deck no longer stops the others, and stale results are retried twice first.
+- **Keep Anki usable while an add-on forecast runs.** The "Recovering RWKV state..." dialog no longer pops up and blocks Anki while an add-on forecast or simulation (such as Search Stats Extended) is running. Anki waits until it finishes and recovers only if the RWKV state was lost meanwhile.
+- **Keep RWKV counts available when scoring overlaps.** A busy scorer preserves installed queue scores. The deck overview shows an ellipsis while it waits for fresh counts, and its callbacks respect navigation into study.
+- **Faster RWKV state builds.** On a collection with 226,546 reviews, the Small model pair rebuilt in 7.1 seconds, down from 8.7 seconds.
+- **Faster full-queue retrievability refreshes.** Refreshing all 7,533 cards in a deck with RWKV-Instant took 153 ms on repeated runs, down from 163 ms.
+
+#### Fixes
+
+- Optimize All preserves saved parameters when a preset’s search fails. Check Database identifies presets with an invalid review-history cutoff so the date can be corrected in Deck Options.
+- Scheduled imports recalculate memory state when the destination uses different parameters. Answer-button states and add-on edits now use the same displayed Stability as the saved card.
+- Recall searches score the cards selected by the rest of the query, and the no-review workload estimate uses both FSRS7 memory components and each card’s last review time.
+- Recall searches, graphs and ordering use the Default preset when a card's home deck or preset is missing. The Browser keeps the other columns readable when it cannot calculate retrievability.
+- When reviews are sorted by retrievability, learning-only queue requests include intraday cards that are due now as well as cards available through learn-ahead.
+- **Keep short delays in the Review queue.** With **Skip learning and relearning queues with FSRS/RWKV** enabled, presets still follow their configured steps. FSRS and RWKV-Curve can also schedule model intervals under one day when same-day reviews are enabled. Both become due in Review at the scheduled time.
+- When a damaged card has no usable stability or review history, FSRS7 repair clears only its memory estimate. The card keeps its schedule and review history. Repairs skip unrelated legacy decks and include cards routed to FSRS7 by add-on rules.
+- Card Info and batch memory metrics use the latest rated scheduling review when the saved review time is missing. With no such review, they estimate recall from the card's schedule and leave the review time empty.
+- Workload simulations now start existing FSRS7 cards at their full memory state's 90% recall interval, within the range the simulator can represent. Later simulated reviews still use a single stability value.
+
+### Technical details
+
+- Legacy SQL recall functions use the displayed Stability (S90) as the interval at which predicted recall reaches 90%.
+- The FSRS engine includes the training and simulation fixes and the updated FSRS-6 optimizer from [7.0.0](https://github.com/open-spaced-repetition/fsrs-rs/releases/tag/v7.0.0). Anki now uses the engine to reconstruct memory states from legacy add-on writes and truncated review histories. [fsrs-rs #485](https://github.com/open-spaced-repetition/fsrs-rs/pull/485)
+- Full replay resolves each card’s history-reset boundary once and packs canonical review rows directly into the existing replay format. The macOS desktop benchmarks produced byte-identical saved states and retrievability scores for the Small, Tiny and Big model pairs.
+- Exact queue refreshes reuse converted inputs for unchanged cards. They fetch current queue membership and retention targets and recalculate elapsed time before scoring.
+- **Answer-time thresholds:** The time head's bin probabilities are interpolated in log time. The graph combines them with the active RWKV answer-button probabilities to estimate the joint chances of each outcome and answering within each threshold; it does not measure the effect of answering faster. The model weights are unchanged from build 115. See [answer-time evaluation](https://github.com/JSchoreels/anki/blob/main/docs/rwkv-answer-time-2026-11-01.MD).
+
+The existing model selector and released RWKV family are shown below for context.
+
+<img width="1028" height="1092" alt="RWKV model selection menu showing Big, Small and Tiny" src="https://github.com/user-attachments/assets/0febc649-e662-4517-a6bb-50315010e457" />
+
+<img width="1586" height="588" alt="Comparison of the released RWKV model family" src="https://github.com/user-attachments/assets/5a1cca44-8b2c-48f2-9723-9af50eecf9b8" />
+
+## 26.09.4+fsrs7.build.115 — 2026-11-14
+
 Changes since the last normal release, [build 110](https://github.com/JSchoreels/anki/releases/tag/26.09.3%2Bfsrs7.build.110). The application version is `26.09.4+fsrs7`, incorporating [Anki 26.09.4](https://github.com/ankitects/anki/releases/tag/26.09.4).
 
 ### User facing changes
@@ -40,6 +91,8 @@ Changes since the last normal release, [build 110](https://github.com/JSchoreels
 #### New Features
 
 - **Choose an RWKV model size.** Deck Options offers Big, Small and Tiny cards with estimated memory and disk use, accuracy and relative replay time. Small is the default. At the default storage precision, Tiny's combined Curve and Instant state uses about 5.3 KB per card and note instead of Small's 7.1 KB, or 26% less, with a small accuracy tradeoff. Each size uses its own Curve and Instant models; **Use one model for RWKV** reduces state use when both schedulers are enabled.
+
+<img width="1028" height="1092" alt="RWKV model selection menu showing Big, Small and Tiny" src="https://github.com/user-attachments/assets/0febc649-e662-4517-a6bb-50315010e457" />
 
 - **Switch models without reopening the profile.** Saving a choice now offers to rebuild RWKV state immediately when the underlying models change. If the model layout stays the same, the existing state is kept.
 
@@ -78,6 +131,8 @@ Changes since the last normal release, [build 110](https://github.com/JSchoreels
 ### Technical details
 
 - **RWKV model family:** Big uses SM91s2 for Curve and SM99 for Instant, Small uses SM92 and SM98, and Tiny uses SM106 and SM101. A paired runtime replays both models; Instant-only configurations use only the Instant model and fall back to FSRS for intervals. Model identities determine whether cached state must be rebuilt. Small's SM92 has the answer-time head; Big and Tiny do not. Details and accuracy methodology: [family wiring](https://github.com/JSchoreels/anki/blob/main/docs/rwkv-sm114-2026-11-13.MD) and [answer-time evaluation](https://github.com/JSchoreels/anki/blob/main/docs/rwkv-answer-time-2026-11-01.MD).
+
+<img width="1586" height="588" alt="Comparison of the released RWKV model family" src="https://github.com/user-attachments/assets/5a1cca44-8b2c-48f2-9723-9af50eecf9b8" />
 
 - **Model-size timing:** On one Windows collection copy with 13,980 reviewed cards and 225,132 reviews, estimated cold state builds with both schedulers were 23.3 seconds for Big, 7.8 seconds for Small and 7.2 seconds for Tiny. These estimates add a separately measured Python cost to native replay; actual time depends on hardware and collection. See the [benchmark and methodology](https://github.com/JSchoreels/anki/blob/main/docs/rwkv-speed-test-2026-11-14.MD).
 
@@ -540,6 +595,8 @@ including prerelease 94 and the unpublished drafts.
 Performance depends on the collection and hardware. The
 [benchmarks](docs/clanki-improvements-benchmark.MD) found no clear overall
 Check Database speedup; Windows audio timings use a simulated transport.
+
+The Browser, sidebar, Empty Cards, deck count, finished study screen, Check Database, web asset, FSRS preset save and Windows mpv speedups, and the fixes for redo after undo, day rollover notifications, callbacks to closed windows and notes-mode average intervals, were ported from Expertium's [Clanki](https://github.com/Expertium/Clanki) fork ([source at `20a4e77a9`](https://github.com/Expertium/Clanki/tree/20a4e77a9119c71cc4a8d51c2febe09c2f75e426)), in fork commit `91979c359`. Thanks to Expertium for that work.
 
 All 12 installer and portable downloads are available for macOS, Windows and
 Linux, on ARM64 and x64. This build is unsigned.

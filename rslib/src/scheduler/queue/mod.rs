@@ -29,6 +29,7 @@ use self::undo::CutoffSnapshot;
 use self::undo::QueueUpdate;
 use super::states::SchedulingStates;
 use super::timing::SchedTimingToday;
+use crate::card::CardQueue;
 use crate::prelude::*;
 use crate::scheduler::rwkv::RwkvReviewScoreEligibility;
 use crate::scheduler::states::load_balancer::LoadBalancer;
@@ -48,7 +49,9 @@ pub(crate) struct CardQueues {
     current_learning_cutoff: TimestampSecs,
     shown_top_card: Option<CardId>,
     non_news_sorted_by_retrievability: bool,
+    new_cards_gathered_by_field: bool,
     deferred_rwkv_reviews: HashMap<CardId, DeferredRwkvReview>,
+    next_review_step_due: Option<TimestampSecs>,
     rwkv_learning_repeat_guards: Option<RwkvLearningRepeatGuards>,
     blocked_rwkv_learning_cards: HashSet<CardId>,
     new_review_mix_progress: NewReviewMixProgress,
@@ -155,7 +158,14 @@ impl Collection {
     ) -> Result<QueuedCards> {
         let queues = self.get_queues()?;
         let counts = queues.counts();
-        let entries: Vec<_> = if intraday_learning_only {
+        let entries: Vec<_> = if intraday_learning_only && queues.non_news_sorted_by_retrievability
+        {
+            // Due intraday cards are mixed into the main queue in this mode.
+            queues
+                .iter()
+                .filter(|entry| entry.kind() == QueueEntryKind::Learning)
+                .collect()
+        } else if intraday_learning_only {
             queues
                 .intraday_now_iter()
                 .chain(queues.intraday_ahead_iter())
@@ -171,36 +181,36 @@ impl Collection {
             queues.mark_top_card_shown(shown.map(|(card_id, _)| card_id));
             self.state.shown_card = shown;
         }
-        let cards: Vec<_> = entries
-            .into_iter()
-            .map(|entry| {
-                let card = self
-                    .storage
-                    .get_card(entry.card_id())?
-                    .or_not_found(entry.card_id())?;
-                require!(
-                    card.mtime == entry.mtime(),
-                    "bug: card modified without updating queue: id:{} card:{} entry:{}",
-                    card.id,
-                    card.mtime,
-                    entry.mtime()
-                );
-
-                let (next_states, card) = if skip_scheduling_states {
-                    (None, card)
-                } else {
-                    let (states, card) = self.get_scheduling_states_inner(card, None)?;
-                    (Some(states), card)
-                };
-
-                Ok(QueuedCard {
-                    context: new_scheduling_context(self, &card)?,
-                    card,
-                    states: next_states,
-                    kind: entry.kind(),
-                })
-            })
-            .collect::<Result<_>>()?;
+        let mut cards = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let card = self
+                .storage
+                .get_card(entry.card_id())?
+                .or_not_found(entry.card_id())?;
+            require!(
+                card.mtime == entry.mtime(),
+                "bug: card modified without updating queue: id:{} card:{} entry:{}",
+                card.id,
+                card.mtime,
+                entry.mtime()
+            );
+            // Main-queue learning entries can also represent interday learning.
+            if intraday_learning_only && !card.is_intraday_learning() {
+                continue;
+            }
+            let (next_states, card) = if skip_scheduling_states {
+                (None, card)
+            } else {
+                let (states, card) = self.get_scheduling_states_inner(card, None)?;
+                (Some(states), card)
+            };
+            cards.push(QueuedCard {
+                context: new_scheduling_context(self, &card)?,
+                card,
+                states: next_states,
+                kind: entry.kind(),
+            });
+        }
         Ok(QueuedCards {
             cards,
             new_count: counts.new,
@@ -223,6 +233,15 @@ fn new_scheduling_context(col: &mut Collection, card: &Card) -> Result<Schedulin
 }
 
 impl CardQueues {
+    fn track_review_step_due(&mut self, due: Option<TimestampSecs>) {
+        if let Some(due) = due {
+            self.next_review_step_due = Some(
+                self.next_review_step_due
+                    .map_or(due, |current| current.min(due)),
+            );
+        }
+    }
+
     pub(crate) fn main_contains(&self, card_id: CardId) -> bool {
         self.main.iter().any(|entry| entry.id == card_id)
     }
@@ -409,7 +428,14 @@ impl Collection {
         }
     }
 
-    pub(crate) fn maybe_clear_study_queues_after_op(&mut self, op: &OpChanges) {
+    pub(crate) fn maybe_clear_study_queues_after_op(&mut self, op: &mut OpChanges) {
+        if op.op != Op::AnswerCard && (op.changes.note || op.changes.notetype) {
+            op.changes.study_queue_order = self
+                .state
+                .card_queues
+                .as_ref()
+                .is_some_and(|queues| queues.new_cards_gathered_by_field);
+        }
         if op.op != Op::AnswerCard && op.requires_study_queue_rebuild() {
             self.clear_study_queues();
         }
@@ -444,9 +470,16 @@ impl Collection {
             };
             let cutoff_snapshot = queues.update_learning_cutoff_and_count();
             let queue_build_time = queues.build_time;
+            let review_step_due = if card.queue == CardQueue::Review && !card.is_filtered() {
+                card.review_step_due_at()
+            } else {
+                None
+            };
+            queues.track_review_step_due(review_step_due);
             self.save_queue_update_undo(Box::new(QueueUpdate {
                 entry,
                 learning_requeue: requeued_learning,
+                review_step_due,
                 queue_build_time,
                 cutoff_snapshot,
             }));
@@ -468,6 +501,7 @@ impl Collection {
             self.save_queue_update_undo(Box::new(QueueUpdate {
                 entry,
                 learning_requeue: None,
+                review_step_due: None,
                 queue_build_time: TimestampMillis(0),
                 cutoff_snapshot: CutoffSnapshot {
                     learning_count: 0,
@@ -489,6 +523,9 @@ impl Collection {
                 .map(|queues| {
                     queues.due_intraday_needs_retrievability_resort()
                         || queues.deferred_rwkv_review_is_ready()
+                        || queues
+                            .next_review_step_due
+                            .is_some_and(|due| due <= TimestampSecs::now())
                 })
                 .unwrap_or(false)
         {

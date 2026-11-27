@@ -33,8 +33,15 @@ auto-rebuilds on changes (`just rebuild-web` triggers a one-off rebuild).
 
 ## Building/checking
 
-`just check` will format the code and run the main build & checks.
-Please do this as a final step before marking a task as completed.
+1. **While editing.** Run focused tests for the behavior you changed. Use
+   `just test-py-target` with specific Python test paths or case IDs.
+2. **Before committing.** Run `just check-local`. It runs the main build,
+   formatting, lint, and test checks with two Cargo jobs and two Rust test
+   workers, and skips the installer tests.
+3. **Before pushing or updating the installed app.** Run `just check` on
+   the commit you intend to push or install. It includes the installer tests.
+   When updating the app, build from that commit and verify that the installed
+   build matches it.
 
 Run `just` (or `just --list`) to see all available commands.
 
@@ -46,25 +53,25 @@ unreleased section so the release notes remain current throughout development.
 
 ## Releases
 
-Push the exact release commit and wait for its complete remote CI matrix before
-dispatching a draft or public release. Use the `just release::draft` recipe for
-drafts; its local preflight waits for CI and only dispatches the GitHub release
-workflow after CI succeeds. If CI fails, fix the failure, push the new commit,
-and run the recipe again. Do not invoke `release.yml` directly or pass
-`--skip-ci-check=true` unless the user explicitly requests bypassing the CI
-gate.
+Run `just check` before preparing a draft or public release. Push the exact
+release commit and wait for all six platform checks in its CI matrix to pass.
+On `main`, use `just ci --branch main` to run the full matrix. Draft releases
+require a passing full matrix even when dispatched directly from GitHub. Use
+`just release::draft` for drafts so it can enforce this requirement before
+dispatch. If CI fails, fix the failure and rerun validation on the new commit.
 
 ## Quick iteration
 
 During development, you can build/check subsections of our code:
 
-- Rust: `cargo check`
-- Python: `just lint` (runs mypy/ruff), and if wheel-related, `just wheels`
-- TypeScript/Svelte: `just lint` (includes check:svelte and check:typescript)
+- Rust: `cargo check -j 2 -p anki` for compiler feedback on the core crate.
+- Python/Qt: `just test-py-target` with the test cases you changed or depend on.
+- TypeScript/Svelte: `just test-ts` for the frontend unit suite.
 
-Language-specific tests are also available: `just test-rust`, `just test-py`,
-`just test-ts`. Use `just fmt` / `just fix-fmt` for formatting and
-`just fix-lint` to auto-fix lint issues.
+Use `just test-rust` and `just test-py` for the full Rust and Python suites.
+Use `just lint` for lint and type checks, and `just wheels` for wheel packaging.
+Use `just fmt` and `just fix-fmt` for formatting and `just fix-lint` to auto-fix
+lint issues.
 
 TypeScript/Svelte browser e2e tests live in `ts/tests/e2e/` and run with
 `just test-e2e`. The harness launches a temporary Anki instance and drives
@@ -125,10 +132,9 @@ communicating with the Rust backend (which happens over POST requests).
 
 ## Fixing errors
 
-When dealing with build errors or failing tests, invoke 'check' or one
-of the quick iteration commands regularly. This helps verify your changes
-are correct. To locate other instances of a problem, run the check again -
-don't attempt to grep the codebase.
+When dealing with build errors or failing tests, rerun the relevant quick
+iteration command after each fix. Use the failing check to locate other
+instances of the problem.
 
 ## Ignores
 

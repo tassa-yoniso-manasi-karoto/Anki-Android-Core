@@ -4,11 +4,14 @@
 mod burying;
 mod gathering;
 pub(crate) mod intersperser;
+mod preview;
 pub(crate) mod sized_chain;
 mod sorting;
 
 #[cfg(test)]
 mod benchmark;
+#[cfg(test)]
+mod suspended_tests;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -18,6 +21,7 @@ use std::sync::Arc;
 use intersperser::Intersperser;
 use sized_chain::SizedChain;
 
+use self::preview::PreviewTrace;
 use super::BuryMode;
 use super::CardQueues;
 use super::Counts;
@@ -33,6 +37,7 @@ use crate::deckconfig::NewCardGatherPriority;
 use crate::deckconfig::NewCardSortOrder;
 use crate::deckconfig::ReviewCardOrder;
 use crate::deckconfig::ReviewMix;
+use crate::deckconfig::SuspendedCardOrder;
 use crate::decks::limits::LimitTreeMap;
 use crate::prelude::*;
 use crate::scheduler::states::load_balancer::LoadBalancer;
@@ -117,6 +122,7 @@ pub(crate) struct NewCard {
     pub original_deck_id: DeckId,
     pub template_index: u32,
     pub hash: u64,
+    pub suspended: bool,
 }
 
 impl From<DueCard> for MainQueueEntry {
@@ -157,6 +163,8 @@ impl From<DueCard> for LearningQueueEntry {
 pub(super) struct QueueSortOptions {
     pub(super) new_order: NewCardSortOrder,
     pub(super) new_gather_priority: NewCardGatherPriority,
+    pub(super) new_gather_field: String,
+    pub(super) suspended_card_order: SuspendedCardOrder,
     pub(super) review_order: ReviewCardOrder,
     pub(super) day_learn_mix: ReviewMix,
     pub(super) intraday_learn_mix: ReviewMix,
@@ -181,6 +189,7 @@ pub(super) struct QueueBuilder {
     new_review_mix_progress: NewReviewMixProgress,
     limits: LimitTreeMap,
     load_balancer: Option<LoadBalancer>,
+    preview: Option<PreviewTrace>,
     context: Context,
 }
 
@@ -202,16 +211,43 @@ struct Context {
 
 impl QueueBuilder {
     pub(super) fn new(col: &mut Collection, deck_id: DeckId) -> Result<Self> {
+        Self::with_options(col, deck_id, None)
+    }
+
+    fn with_options(
+        col: &mut Collection,
+        deck_id: DeckId,
+        draft: Option<&crate::deckconfig::UpdateDeckConfigsRequest>,
+    ) -> Result<Self> {
         let timing = col.timing_for_timestamp(TimestampSecs::now())?;
-        let new_cards_ignore_review_limit = col.get_config_bool(BoolKey::NewCardsIgnoreReviewLimit);
-        let apply_all_parent_limits = col.get_config_bool(BoolKey::ApplyAllParentLimits);
-        let config_map = col.storage.get_deck_config_map()?;
-        let root_deck = col.storage.get_deck(deck_id)?.or_not_found(deck_id)?;
+        let new_cards_ignore_review_limit = draft.map_or_else(
+            || col.get_config_bool(BoolKey::NewCardsIgnoreReviewLimit),
+            |d| d.new_cards_ignore_review_limit,
+        );
+        let apply_all_parent_limits = draft.map_or_else(
+            || col.get_config_bool(BoolKey::ApplyAllParentLimits),
+            |d| d.apply_all_parent_limits,
+        );
+        let mut config_map = col.storage.get_deck_config_map()?;
+        let mut deck_map = col.storage.get_decks_map()?;
+        let mut root_deck = deck_map.get(&deck_id).cloned().or_not_found(deck_id)?;
         let mut decks = col.storage.child_decks(&root_deck)?;
         decks.insert(0, root_deck.clone());
         if apply_all_parent_limits {
             for parent in col.storage.parent_decks(&root_deck)? {
                 decks.insert(0, parent);
+            }
+        }
+        if let Some(draft) = draft {
+            preview::apply_draft(
+                draft,
+                &mut config_map,
+                &root_deck,
+                &mut deck_map,
+                timing.days_elapsed,
+            )?;
+            for deck in std::iter::once(&mut root_deck).chain(&mut decks) {
+                deck.clone_from(deck_map.get(&deck.id).or_not_found(deck.id)?);
             }
         }
         let mut limits = LimitTreeMap::build(
@@ -275,10 +311,8 @@ impl QueueBuilder {
         } else {
             None
         };
-        let deck_map = col.storage.get_decks_map()?;
-
-        let load_balancer = col
-            .get_config_bool(BoolKey::LoadBalancerEnabled)
+        // A preview never assigns a new due date.
+        let load_balancer = (draft.is_none() && col.get_config_bool(BoolKey::LoadBalancerEnabled))
             .then(|| {
                 let did_to_dcid = deck_map
                     .values()
@@ -306,6 +340,7 @@ impl QueueBuilder {
             new_review_mix_progress,
             limits,
             load_balancer,
+            preview: draft.map(|_| PreviewTrace::default()),
             context: Context {
                 timing,
                 config_map,
@@ -313,9 +348,11 @@ impl QueueBuilder {
                 sort_options,
                 seen_note_ids: HashMap::new(),
                 deck_map,
-                fsrs: col.get_config_bool(BoolKey::Fsrs),
-                fsrs_short_term_with_steps: col
-                    .get_config_bool(BoolKey::FsrsShortTermWithStepsEnabled),
+                fsrs: draft.map_or_else(|| col.get_config_bool(BoolKey::Fsrs), |d| d.fsrs),
+                fsrs_short_term_with_steps: draft.map_or_else(
+                    || col.get_config_bool(BoolKey::FsrsShortTermWithStepsEnabled),
+                    |d| d.fsrs_short_term_with_steps_enabled,
+                ),
                 rwkv_review_queue_scores,
                 reviewed_today_card_ids,
                 same_day_reviews_may_ignore_limit,
@@ -331,7 +368,19 @@ impl QueueBuilder {
 
         let current_deck_id = card.deck_id;
         let original_deck_id = card.original_deck_id;
-        match card.queue {
+        let mut gather_queue = card.queue;
+        if card.queue == CardQueue::Suspended
+            && self
+                .context
+                .deck_map
+                .get(&current_deck_id)
+                .and_then(Deck::config_id)
+                .and_then(|id| self.context.config_map.get(&id))
+                .is_some_and(|c| c.inner.include_suspended_cards_in_learnable_pool)
+        {
+            gather_queue = CardQueue::New;
+        }
+        match gather_queue {
             CardQueue::New => {
                 let card = NewCard {
                     id: card.id,
@@ -341,6 +390,7 @@ impl QueueBuilder {
                     original_deck_id,
                     template_index: card.template_idx as u32,
                     hash: 0,
+                    suspended: card.queue == CardQueue::Suspended,
                 };
                 require!(self.add_new_card(card), "current new card was buried");
                 self.limits.reserve_new_card(current_deck_id)?;
@@ -535,7 +585,13 @@ impl QueueBuilder {
             current_learning_cutoff: now,
             shown_top_card: None,
             non_news_sorted_by_retrievability: shared_r_sort,
+            new_cards_gathered_by_field: matches!(
+                self.context.sort_options.new_gather_priority,
+                NewCardGatherPriority::NoteFieldAscending
+                    | NewCardGatherPriority::NoteFieldDescending
+            ),
             deferred_rwkv_reviews: self.deferred_rwkv_reviews,
+            next_review_step_due: None,
             rwkv_learning_repeat_guards,
             blocked_rwkv_learning_cards: HashSet::new(),
             new_review_mix_progress: self.new_review_mix_progress,
@@ -604,6 +660,8 @@ fn sort_options(deck: &Deck, config_map: &HashMap<DeckConfigId, DeckConfig>) -> 
         .map(|config| QueueSortOptions {
             new_order: config.inner.new_card_sort_order(),
             new_gather_priority: config.inner.new_card_gather_priority(),
+            new_gather_field: config.inner.new_card_gather_field.clone(),
+            suspended_card_order: config.inner.suspended_card_order(),
             review_order: config.inner.review_order(),
             day_learn_mix: config.inner.interday_learning_mix(),
             intraday_learn_mix: config.intraday_learning_mix(),
@@ -709,7 +767,11 @@ impl Collection {
         queues.gather_cards(self)?;
         let gathered = std::time::Instant::now();
 
+        let next_review_step_due = self
+            .storage
+            .next_review_step_in_active_decks(queues.context.timing.now)?;
         let mut queues = queues.build(self.learn_ahead_secs() as i64);
+        queues.next_review_step_due = next_review_step_due;
         if let Some(card) = current_card {
             queues.preserve_current_card(card.id)?;
         }
@@ -2170,6 +2232,64 @@ mod test {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intraday_learning_only_includes_sorted_due_cards_and_learn_ahead() -> Result<()> {
+        use anki_proto::scheduler::GetQueuedCardsRequest;
+
+        use crate::services::SchedulerService;
+
+        let mut col = Collection::new();
+        col.set_config_bool(BoolKey::Fsrs, true, true)?;
+        let mut deck = col.get_or_create_normal_deck("Default")?;
+        col.set_deck_review_order(&mut deck, ReviewCardOrder::RetrievabilityAscending);
+        let timing = col.timing_today()?;
+        let now = timing.now.0 as i32;
+        let today = timing.days_elapsed as i32;
+        let mut add = |queue, ctype, due| {
+            add_memory_state_card(&mut col, deck.id, queue, ctype, due, 86_400, 30.0)
+        };
+        let due = add(CardQueue::Learn, CardType::Relearn, now - 60)?;
+        let ahead = add(CardQueue::Learn, CardType::Learn, now + 60)?;
+        add(CardQueue::Learn, CardType::Learn, now + 600)?;
+        add(CardQueue::DayLearn, CardType::Learn, today)?;
+        add(CardQueue::Review, CardType::Review, today)?;
+        CardAdder::new().deck(deck.id).add(&mut col);
+
+        let mut builder = QueueBuilder::new(&mut col, deck.id)?;
+        col.storage.update_active_decks(&deck)?;
+        // Keep the future cards in today's queue even when run near rollover.
+        builder.context.timing.next_day_at = timing.now.adding_secs(86_400);
+        builder.gather_cards(&mut col)?;
+        col.state.card_queues = Some(builder.build(120));
+        for skip_scheduling_states in [false, true] {
+            let queued = SchedulerService::get_queued_cards(
+                &mut col,
+                GetQueuedCardsRequest {
+                    fetch_limit: 1,
+                    intraday_learning_only: true,
+                    skip_scheduling_states,
+                },
+            )?;
+            let cards: Vec<_> = queued
+                .cards
+                .iter()
+                .map(|entry| (entry.card.as_ref().unwrap().id, entry.states.is_some()))
+                .collect();
+            assert_eq!(
+                cards,
+                [
+                    (due.0, !skip_scheduling_states),
+                    (ahead.0, !skip_scheduling_states)
+                ]
+            );
+            assert_eq!(
+                [queued.new_count, queued.learning_count, queued.review_count],
+                [1, 3, 1]
+            );
         }
         Ok(())
     }

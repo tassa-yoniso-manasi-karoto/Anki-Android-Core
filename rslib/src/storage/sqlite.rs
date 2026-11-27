@@ -18,6 +18,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::params;
 use rusqlite::trace::TraceEvent;
 use rusqlite::types::FromSqlError;
+use rusqlite::types::Value as SqlValue;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -34,6 +35,7 @@ use crate::prelude::*;
 use crate::scheduler::timing::local_minutes_west_for_stamp;
 use crate::scheduler::timing::v1_creation_date;
 use crate::storage::card::data::CardData;
+use crate::text::strip_html_preserving_media_filenames;
 use crate::text::without_combining;
 use crate::text::CowMapping;
 
@@ -81,12 +83,25 @@ fn open_or_create_collection_db(
     db.set_prepared_statement_cache_capacity(50);
 
     add_field_index_function(&db)?;
+    add_field_sort_value_function(&db)?;
     add_regexp_function(&db)?;
     add_regexp_fields_function(&db)?;
     add_regexp_tags_function(&db)?;
     add_process_text_function(&db)?;
     add_fnvhash_function(&db)?;
     add_extract_original_position_function(&db)?;
+    db.create_scalar_function(
+        "review_step_due_at",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let data: CardData = ctx.get(0)?;
+            Ok(
+                crate::card::review_step_due_at(data.last_review_time, data.review_step_secs)
+                    .map(|due| due.0),
+            )
+        },
+    )?;
     add_extract_custom_data_function(&db)?;
     add_extract_fsrs_variable(&db)?;
     add_extract_fsrs_retrievability(&db)?;
@@ -245,6 +260,37 @@ fn add_field_index_function(db: &Connection) -> rusqlite::Result<()> {
             let mut fields = ctx.get_raw(0).as_str()?.split('\x1f');
             let idx: u16 = ctx.get(1)?;
             Ok(fields.nth(idx as usize).unwrap_or("").to_string())
+        },
+    )
+}
+
+/// Return a SQLite number, text, or NULL so ORDER BY can compare field values
+/// without treating a partial number like "10a" as numeric.
+fn add_field_sort_value_function(db: &Connection) -> rusqlite::Result<()> {
+    db.create_scalar_function(
+        "field_sort_value",
+        2,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            if ctx.get_raw(0) == ValueRef::Null {
+                return Ok(SqlValue::Null);
+            }
+            let raw = ctx.get_raw(0).as_str()?;
+            let field = if ctx.get::<bool>(1)? {
+                strip_html_preserving_media_filenames(raw)
+            } else {
+                Cow::Borrowed(raw)
+            };
+            let value = field.trim();
+            Ok(if value.is_empty() {
+                SqlValue::Null
+            } else if let Ok(number) = value.parse::<i64>() {
+                SqlValue::Integer(number)
+            } else if let Some(number) = value.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                SqlValue::Real(number)
+            } else {
+                SqlValue::Text(value.into())
+            })
         },
     )
 }
@@ -463,6 +509,21 @@ fn add_extract_fsrs_variable(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// The scalar SQL functions have no model parameters. Anchor their legacy
+/// forgetting curve at the card's public S90.
+fn legacy_curve_retrievability(
+    state: crate::card::FsrsMemoryState,
+    seconds: u32,
+    decay: f32,
+) -> f32 {
+    let scalar_state = fsrs::MemoryState {
+        stability: state.stability,
+        stability_fast: state.stability,
+        difficulty: state.difficulty,
+    };
+    current_retrievability(scalar_state, seconds as f32 / 86_400.0, decay)
+}
+
 /// eg. extract_fsrs_retrievability(card.data, card.due, card.ivl,
 /// timing.days_elapsed, timing.next_day_at, timing.now) -> float | null
 fn add_extract_fsrs_retrievability(db: &Connection) -> rusqlite::Result<()> {
@@ -512,9 +573,9 @@ fn add_extract_fsrs_retrievability(db: &Connection) -> rusqlite::Result<()> {
                 (today as u32).saturating_sub(review_day) * 86_400
             };
             let decay = card_data.decay.unwrap_or(FSRS5_DEFAULT_DECAY);
-            let retrievability = card_data.memory_state().map(|state| {
-                current_retrievability(state.into(), seconds_elapsed as f32 / 86_400.0, decay)
-            });
+            let retrievability = card_data
+                .memory_state()
+                .map(|state| legacy_curve_retrievability(state, seconds_elapsed, decay));
             Ok(retrievability)
         },
     )
@@ -582,12 +643,8 @@ fn add_extract_fsrs_relative_retrievability(db: &Connection) -> rusqlite::Result
                                 secs_elapsed
                             };
 
-                        let current_retrievability = current_retrievability(
-                            state.into(),
-                            seconds_elapsed as f32 / 86_400.0,
-                            decay,
-                        )
-                        .max(0.0001);
+                        let current_retrievability =
+                            legacy_curve_retrievability(state, seconds_elapsed, decay).max(0.0001);
 
                         return Ok(Some(
                             -(current_retrievability.powf(-1.0 / decay) - 1.)
@@ -924,6 +981,28 @@ mod test {
                 |row| row.get(0),
             )?;
             assert_eq!(matched, expected, "pattern={pattern}, indices={indices}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_retrievability_sql_uses_public_stability() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        add_extract_fsrs_retrievability(&db)?;
+        add_extract_fsrs_relative_retrievability(&db)?;
+        // At the public S90, both cards are exactly due for a 90% target.
+        for data in [
+            r#"{"s":20,"s_int":40,"s_fast":3,"d":5,"decay":0.2,"dr":0.9}"#,
+            r#"{"s":20,"d":5,"decay":0.2,"dr":0.9}"#,
+        ] {
+            let (r, relative): (f32, f32) = db.query_row(
+                "select extract_fsrs_retrievability(?1, 20, 20, 20, 0, 0),
+                        extract_fsrs_relative_retrievability(?1, 20, 20, 20, 0, 0)",
+                [data],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert!((r - 0.9).abs() < 1e-5, "{r}");
+            assert!((relative + 1.0).abs() < 1e-5, "{relative}");
         }
         Ok(())
     }

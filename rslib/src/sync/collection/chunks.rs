@@ -458,6 +458,7 @@ impl From<CardEntry> for Card {
             desired_retention: data.fsrs_desired_retention,
             decay: data.decay,
             last_review_time: data.last_review_time,
+            review_step_secs: data.review_step_secs,
             rwkv_history_reset_after: data.rwkv_history_reset_after,
             custom_data: data.custom_data,
         }
@@ -833,7 +834,7 @@ mod test {
                     },
                     Usn(-1),
                 )?;
-                let candidates = col.storage.card_ids_with_foreign_fsrs_state()?;
+                let candidates = col.foreign_fsrs_repair_candidates()?;
                 assert_eq!(col.repair_foreign_fsrs_memory_states_inner(candidates)?, 1);
 
                 let repaired = col.storage.get_card(card.id)?.unwrap();

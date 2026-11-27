@@ -42,11 +42,17 @@ The default resolver maps a card to the FSRS preset derived from its home deck
 config. Future add-on sources can provide the same narrow FSRS preset shape
 without pretending to be full deck configs.
 
+Recall searches, graphs and sorting still honor matching add-on overlays. If a
+card has no matching overlay and its home deck or preset is missing, these
+reads use the Default preset. Answer scheduling requires a valid resolved preset.
+
 Python add-ons can read the resolved preset with
 `Collection.fsrs_preset_for_card(card_id)`. The returned data is read-only and
 uses the same resolver as review scheduling, so it includes add-on overlay
 matches from `fsrsPresetOverlay` and falls back to the card's home deck config
 when no overlay rule matches.
+
+Optimize All saves successful fits and the settings edited in Deck Options. An invalid search on another preset leaves its saved parameters in place. Scheduled imports replay memory state under the destination preset when source parameters differ or were omitted. The no-review workload estimate follows each card’s current two-trace curve. Simulations with future answers initialize the library’s single stability value to match each existing FSRS-7 card’s S90 under its simulation preset. Later simulated reviews follow the library’s single-trace model.
 
 ## FSRS-6 comparisons
 
@@ -265,8 +271,8 @@ target count and run on Rayon worker lanes. Progress is reported with the same
 per-preset review counts and iteration progress.
 
 FSRS-7 optimization and parameter evaluation store each card's review history
-once and reference its training targets by prefix. FSRS-6 optimization expands
-those targets because its trainer still requires individual items. Historical
+once and reference its training targets by prefix. Anki passes expanded targets
+to the FSRS-6 trainer. Historical
 FSRS calibration also reuses compact histories for final-fit predictions and
 validation-fold training and predictions. The fsrs-rs compact prediction API
 accepts a selected prefix slice without expanding histories, and Anki maps its
@@ -362,7 +368,14 @@ Desktop-only RWKV review settings are stored separately in deck config `other`
 under the `jschoreels.rwkv` key. See `rwkv.MD` for RWKV queue scoring, warm-up
 state, settings, inference runtime, and Rust/NEON parity coverage.
 
-General display-order settings use deck config `other["jschoreels.deckoptions"]`.
+General deck options use deck config `other["jschoreels.deckoptions"]`.
+`include_suspended_cards_in_learnable_pool` opts a preset's decks into offering
+suspended cards under the daily new-card limit. `suspended_card_order` controls
+how the selected deck mixes these with ordinary new cards. Mixed (0) is the
+default, Suspended before New is 1, and New before Suspended is 2.
+`new_card_gather_field` stores the field name for ascending (8) and descending
+(9) note-field gather orders. An empty name uses each note type’s sort field.
+Mixed ranks both groups together by field, and each “before” mode ranks within groups.
 `intraday_learning_mix` defaults to Mix (0), with After (1) and Before (2) placing
 due intraday learning/relearning after or before the remaining queue while
 retaining the selected review sort within each group. The earlier
@@ -397,10 +410,13 @@ The stored desired retention is not replaced with a preset default.
 With `include_retrievability=False`, only stored card values are read. Otherwise
 the native full-state calculation uses the same selected presets, fractional
 elapsed time, and missing-last-review-time lookup as Card Info. Preset resolution
-is batched and request scoped. No historical states are reconstructed, and no
-card values or review logs are written. Missing state on a reviewed card remains
-absent; consumers requiring Card Info's initialization behavior should fall back
-to `card_stats_data()` for that card. The existing full statistics API is unchanged.
+is batched and request scoped. If the stored timestamp is missing or zero,
+both reads use the latest rated scheduling review. With no such review they use
+the scheduler’s elapsed-time estimate, which uses the due date and interval for
+day-based reviews. Card Info can cache an actual review time. The batch API
+reads existing memory states without modifying cards or review logs. Callers
+that need Card Info to initialize a missing memory state can use
+`card_stats_data()` for that card.
 
 
 `Collection.card_details()` additionally returns compact scheduling fields and

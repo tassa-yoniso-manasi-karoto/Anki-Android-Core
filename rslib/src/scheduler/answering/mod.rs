@@ -117,6 +117,24 @@ struct CardStateUpdater {
 }
 
 impl CardStateUpdater {
+    fn next_answer_states(
+        &self,
+        current: CardState,
+        context: &StateContext,
+    ) -> Result<SchedulingStates> {
+        let mut states = current.next_states(context);
+        if self.fsrs_preset.fsrs_version == crate::deckconfig::FsrsVersion::Seven
+            && context.fsrs_next_states.is_some()
+        {
+            let fsrs = FSRS::new(&self.fsrs_preset.params)?;
+            states.update_next_memory_states(|state| state.stability = fsrs.s90((*state).into()));
+        }
+        states.dynamic_desired_retentions = self.dynamic_desired_retentions;
+        states.dynamic_desired_retention_enabled =
+            self.fsrs_preset.dynamic_desired_retention.is_some();
+        Ok(states)
+    }
+
     /// Returns information required when transitioning from one card state to
     /// another with `next_states()`. This separate structure decouples the
     /// state handling code from the rest of the Anki codebase.
@@ -222,7 +240,11 @@ impl CardStateUpdater {
         next: CardState,
         rating: Rating,
     ) -> Result<RevlogEntryPartial> {
-        let revlog = match next {
+        let previous_review_step = self
+            .card
+            .review_step_due_at()
+            .and(self.card.review_step_secs);
+        let mut revlog = match next {
             CardState::Normal(normal) => {
                 // transitioning from filtered state?
                 if let CardState::Filtered(filtered) = &current {
@@ -255,6 +277,9 @@ impl CardStateUpdater {
             }
         };
 
+        if !matches!(next, CardState::Filtered(FilteredState::Preview(_))) {
+            revlog.set_review_steps(previous_review_step, self.card.review_step_secs);
+        }
         Ok(revlog)
     }
 
@@ -414,6 +439,7 @@ impl Collection {
         let (addon_rules, addon_match) = self.addon_retention_for_card(&card)?;
         let base_override = desired_retention_override.or(addon_match.map(|value| value.retention));
         let note_id = card.note_id;
+        let stored_queue = card.queue;
         let ctx = self.card_state_updater(card, base_override)?;
         let current = ctx.current_card_state();
         // RWKV-Curve (a Curve preset, or Instant's Curve due dates) without the
@@ -441,10 +467,7 @@ impl Collection {
         if let Some(intervals) = curve {
             use_external_intervals(&mut state_ctx, intervals);
         }
-        let mut states = current.next_states(&state_ctx);
-        states.dynamic_desired_retentions = ctx.dynamic_desired_retentions;
-        states.dynamic_desired_retention_enabled =
-            ctx.fsrs_preset.dynamic_desired_retention.is_some();
+        let mut states = ctx.next_answer_states(current, &state_ctx)?;
         if let Some(rules) = addon_rules.as_ref() {
             self.apply_addon_retention_states(
                 &mut states,
@@ -454,7 +477,9 @@ impl Collection {
                 base_override,
             )?;
         }
-        Ok((states, ctx.into_card()))
+        let mut card = ctx.into_card();
+        card.queue = stored_queue;
+        Ok((states, card))
     }
 
     fn addon_retention_for_card(
@@ -505,8 +530,8 @@ impl Collection {
                         let current = source.current_card_state();
                         let load_balancer =
                             self.review_load_balancer_ctx(&source, source.card.note_id)?;
-                        let source_states =
-                            current.next_states(&source.state_context(load_balancer)?);
+                        let source_states = source
+                            .next_answer_states(current, &source.state_context(load_balancer)?)?;
                         *state = match index {
                             0 => source_states.again,
                             1 => source_states.hard,
@@ -571,10 +596,7 @@ impl Collection {
         let load_balancer_ctx = self.review_load_balancer_ctx(&ctx, note_id)?;
         let mut state_ctx = ctx.state_context(load_balancer_ctx)?;
         use_external_intervals(&mut state_ctx, intervals);
-        let mut states = current.next_states(&state_ctx);
-        states.dynamic_desired_retentions = ctx.dynamic_desired_retentions;
-        states.dynamic_desired_retention_enabled =
-            ctx.fsrs_preset.dynamic_desired_retention.is_some();
+        let mut states = ctx.next_answer_states(current, &state_ctx)?;
         if let Some(rules) = addon_rules.as_ref() {
             self.apply_addon_retention_states(
                 &mut states,
@@ -589,42 +611,36 @@ impl Collection {
 
     /// Describe the next intervals, to display on the answer buttons.
     pub fn describe_next_states(&mut self, choices: &SchedulingStates) -> Result<Vec<String>> {
+        let timed_reviews =
+            self.fsrs_enabled() && self.get_config_bool(BoolKey::FsrsLearningQueuesDisabled);
+        self.describe_next_states_with_timing(choices, timed_reviews)
+    }
+
+    pub(crate) fn describe_next_states_with_timing(
+        &mut self,
+        choices: &SchedulingStates,
+        timed_reviews: bool,
+    ) -> Result<Vec<String>> {
         let collapse_time = self.learn_ahead_secs();
         let now = TimestampSecs::now();
         let timing = self.timing_for_timestamp(now)?;
         let secs_until_rollover = timing.next_day_at.elapsed_secs_since(now).max(0) as u32;
         let show_fuzz_delta = self.get_config_bool(BoolKey::ShowFuzzDeltaAboveAnswerButtons);
 
-        Ok(vec![
-            describe_next_state(
-                choices.again,
-                secs_until_rollover,
-                collapse_time,
-                show_fuzz_delta,
-                &self.tr,
-            ),
-            describe_next_state(
-                choices.hard,
-                secs_until_rollover,
-                collapse_time,
-                show_fuzz_delta,
-                &self.tr,
-            ),
-            describe_next_state(
-                choices.good,
-                secs_until_rollover,
-                collapse_time,
-                show_fuzz_delta,
-                &self.tr,
-            ),
-            describe_next_state(
-                choices.easy,
-                secs_until_rollover,
-                collapse_time,
-                show_fuzz_delta,
-                &self.tr,
-            ),
-        ])
+        Ok([choices.again, choices.hard, choices.good, choices.easy]
+            .into_iter()
+            .map(|state| {
+                let timed = timed_reviews
+                    && !matches!(state, CardState::Filtered(FilteredState::Preview(_)));
+                describe_next_state(
+                    state,
+                    if timed { u32::MAX } else { secs_until_rollover },
+                    if timed { 0 } else { collapse_time },
+                    show_fuzz_delta,
+                    &self.tr,
+                )
+            })
+            .collect())
     }
 
     /// Answer card, writing its new state to the database.
@@ -680,6 +696,14 @@ impl Collection {
                 answer.desired_retention_override_is_final = state == answer.new_state;
             }
         }
+        let daily_limit_queue = if answer.from_queue
+            && original.queue == CardQueue::Suspended
+            && updater.card.queue != CardQueue::Suspended
+        {
+            CardQueue::New
+        } else {
+            original.queue
+        };
         if answer.desired_retention_override_is_final {
             // The supplied scheduling state already uses the final target. Do
             // not replace it with a second native Dynamic DR mapping on save.
@@ -763,7 +787,7 @@ impl Collection {
             }
         }
 
-        self.update_deck_stats_from_answer(usn, answer, &updater, original.queue)?;
+        self.update_deck_stats_from_answer(usn, answer, &updater, daily_limit_queue)?;
         self.maybe_bury_siblings(&original, &updater.config)?;
         let timing = updater.timing;
         let deckconfig_id = updater.original_deck.config_id();
@@ -800,7 +824,7 @@ impl Collection {
             self.add_leech_tags(card.note_id, card.queue == CardQueue::Suspended)?;
         }
 
-        if card.queue == CardQueue::Review {
+        if card.queue == CardQueue::Review && card.review_step_secs.is_none() {
             if let Some(load_balancer) = self
                 .state
                 .card_queues
@@ -926,6 +950,14 @@ impl Collection {
             .storage
             .get_deck_config(home_deck_config_id)?
             .unwrap_or_default();
+        if card.queue == CardQueue::Suspended
+            && !deck.is_filtered()
+            && config.inner.include_suspended_cards_in_learnable_pool
+        {
+            // Only the scheduling copy is unsuspended. The answer transaction
+            // records the real transition, with the suspended original for undo.
+            card.restore_queue_from_type();
+        }
         let fsrs_preset = self.fsrs_preset_for_card(&card)?;
 
         let desired_retention = desired_retention_override.unwrap_or(fsrs_preset.desired_retention);
@@ -1168,7 +1200,8 @@ pub(crate) fn fsrs_elapsed_days(
     fractional: bool,
 ) -> f32 {
     if fractional
-        || matches!(card.queue, CardQueue::Learn)
+        || (card.queue == CardQueue::Learn
+            || card.review_step_secs.is_some_and(|secs| secs < 86_400))
             && matches!(card.ctype, CardType::Learn | CardType::Relearn)
     {
         (now.elapsed_secs_since(last_review_time).max(0) as f32) / 86_400.0
@@ -1319,6 +1352,7 @@ pub(crate) mod test {
     use crate::scheduler::fsrs::preset::FsrsPresetOverlay;
     use crate::scheduler::fsrs::preset::FsrsPresetRule;
     use crate::scheduler::fsrs::preset::FSRS_PRESET_OVERLAY_CONFIG_KEY;
+    use crate::scheduler::states::IntervalKind;
     use crate::scheduler::states::LearnState;
     use crate::scheduler::states::NewState;
     use crate::scheduler::states::NormalState;
@@ -1340,6 +1374,26 @@ pub(crate) mod test {
     }
 
     const SHORT_TERM_RELEARNING_RETENTION: f32 = 0.85;
+
+    #[test]
+    fn fsrs7_next_states_carry_the_s90_as_stability() -> Result<()> {
+        let mut col = Collection::new();
+        col.set_config_bool(BoolKey::Fsrs, true, false)?;
+        let note = crate::tests::NoteAdder::basic(&mut col).add(&mut col);
+        let cid = col.storage.card_ids_of_notes(&[note.id])?[0];
+        let fsrs = FSRS::new(&fsrs::DEFAULT_PARAMETERS)?;
+        let states = col.get_scheduling_states(cid)?;
+        let CardState::Normal(NormalState::Learning(good)) = states.good else {
+            panic!("a new card stays in learning on Good: {:?}", states.good);
+        };
+        let state = good.memory_state.unwrap();
+        assert_ne!(state.stability, state.stability_internal);
+        assert_eq!(
+            state.stability,
+            fsrs.interval_at_retrievability(state.into(), 0.9)
+        );
+        Ok(())
+    }
 
     #[test]
     fn fsrs7_uses_fractional_elapsed_time_for_review_cards() {
@@ -1710,6 +1764,9 @@ pub(crate) mod test {
                 false,
             )?;
             col.update_default_deck_config(|config| {
+                // Keep the first FSRS interval in Review so Instant can select the repeat.
+                config.desired_retention = 0.75;
+                config.relearn_steps.clear();
                 config.rwkv_review_instant_order_enabled = true;
                 config.rwkv_review_allow_same_day_review = true;
                 config.rwkv_review_min_intervening_reviews = 0;
@@ -1719,11 +1776,11 @@ pub(crate) mod test {
             });
             let card_id = add_due_review_card(
                 &mut col,
-                1,
+                10,
                 0,
                 Some(FsrsMemoryState {
-                    stability: 1.0,
-                    stability_internal: 1.0,
+                    stability: 10.0,
+                    stability_internal: 10.0,
                     stability_fast: None,
                     difficulty: 5.0,
                 }),
@@ -1744,10 +1801,28 @@ pub(crate) mod test {
             )?;
             if allow_same_day {
                 assert_eq!(col.answer_again().card_id, card_id);
-                let card = col.storage.get_card(card_id)?.unwrap();
+                let mut card = col.storage.get_card(card_id)?.unwrap();
+                assert_eq!(card.ctype, CardType::Relearn);
                 assert_eq!(card.queue, CardQueue::Review);
                 assert_eq!(card.lapses, 1);
                 assert_eq!(col.storage.get_revlog_entries_for_card(card_id)?.len(), 2);
+
+                col.set_rwkv_review_queue_scores(
+                    DeckId(1),
+                    std::collections::HashMap::from([(card_id, 0.1)]),
+                )?;
+                assert!(col.get_next_card()?.is_none());
+                let delay = card.review_step_secs.unwrap();
+                card.last_review_time = Some(TimestampSecs::now().adding_secs(-i64::from(delay)));
+                col.storage.update_card(&card)?;
+                col.clear_study_queues();
+                col.set_rwkv_review_queue_scores(
+                    DeckId(1),
+                    std::collections::HashMap::from([(card_id, 0.99)]),
+                )?;
+                let ready = col.get_next_card()?.unwrap();
+                assert_eq!(ready.card.id, card_id);
+                assert_eq!(ready.card.queue, CardQueue::Review);
             } else {
                 assert!(col.get_next_card()?.is_none());
             }
@@ -2284,15 +2359,84 @@ pub(crate) mod test {
     }
 
     #[test]
-    fn fsrs_relearning_good_with_tiny_stability_writes_revlog() -> Result<()> {
+    fn preset_learning_steps_advance_in_review_queue() -> Result<()> {
+        let mut col = Collection::new();
+        col.set_config_bool(BoolKey::Fsrs, true, false)?;
+        col.set_config_bool(BoolKey::FsrsLearningQueuesDisabled, true, false)?;
+        col.set_config_bool(BoolKey::FsrsShortTermWithStepsEnabled, false, false)?;
+        col.update_default_deck_config(|config| {
+            config.learn_steps = vec![1.0, 10.0];
+            config.review_order = ReviewCardOrder::RetrievabilityAscending as i32;
+        });
+        NoteAdder::basic(&mut col).add(&mut col);
+
+        let queued = col.get_next_card()?.unwrap();
+        let card_id = queued.card.id;
+        let states = queued.states.unwrap();
+        let answered_at = TimestampSecs::now().adding_secs(-60);
+        col.answer_card(&mut CardAnswer {
+            card_id,
+            current_state: states.current,
+            new_state: states.again,
+            rating: Rating::Again,
+            // The one-minute step has reached its due time when we poll the queue.
+            answered_at: answered_at.as_millis(),
+            milliseconds_taken: 0,
+            custom_data: None,
+            desired_retention_override: None,
+            desired_retention_override_is_final: false,
+            rwkv_s90: None,
+            rwkv_retrievability: None,
+            rwkv_review_kind: None,
+            from_queue: true,
+        })?;
+        let waiting = col.storage.get_card(card_id)?.unwrap();
+        assert_eq!(waiting.queue, CardQueue::Review);
+        assert_eq!(
+            waiting.review_step_due_at(),
+            Some(answered_at.adding_secs(60))
+        );
+        assert_eq!(waiting.remaining_steps, 2);
+        assert_eq!(col.counts(), [0, 0, 1]);
+        assert_eq!(col.search_cards("is:due", SortMode::NoOrder)?, [card_id]);
+
+        assert_eq!(col.answer_good().card_id, card_id);
+        let waiting = col.storage.get_card(card_id)?.unwrap();
+        assert_eq!(waiting.queue, CardQueue::Review);
+        assert_eq!(waiting.remaining_steps, 1);
+        let due = waiting.last_review_time.unwrap().adding_secs(600);
+        assert_eq!(waiting.review_step_due_at(), Some(due));
+        assert_eq!(col.counts(), [0, 0, 0]);
+        assert!(col.search_cards("is:due", SortMode::NoOrder)?.is_empty());
+
+        let timing = col.timing_today()?;
+        for (now, expected) in [(due.adding_secs(-1), 0), (due, 1)] {
+            let counts = col.due_counts(SchedTimingToday { now, ..timing }, 0)?;
+            assert_eq!(counts[&waiting.deck_id].review, expected);
+            assert_eq!(counts[&waiting.deck_id].learning, 0);
+        }
+        col.undo()?;
+        assert_eq!(col.get_next_card()?.unwrap().card.remaining_steps, 2);
+        col.redo()?;
+        assert_eq!(
+            col.storage.get_card(card_id)?.unwrap().review_step_due_at(),
+            Some(due)
+        );
+        assert!(col.get_next_card()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fsrs_relearning_good_saves_model_interval_as_timed_review() -> Result<()> {
         let mut col = Collection::new();
         col.set_config_bool(BoolKey::Fsrs, true, false)?;
         col.set_config_bool(BoolKey::FsrsShortTermWithStepsEnabled, true, false)?;
+        col.set_config_bool(BoolKey::FsrsLearningQueuesDisabled, true, false)?;
         col.update_default_deck_config(|config| {
             config.fsrs_version = FsrsVersion::Seven as i32;
             config.fsrs_params_7 = low_retention_fsrs7_params();
             config.desired_retention = SHORT_TERM_RELEARNING_RETENTION;
-            config.relearn_steps = vec![];
+            config.relearn_steps = vec![1.0, 10.0];
         });
 
         let nt = col.get_notetype_by_name("Basic")?.unwrap();
@@ -2300,12 +2444,15 @@ pub(crate) mod test {
         col.add_note(&mut note, DeckId(1))?;
         let mut card = col.get_first_card();
         let now = TimestampSecs::now();
+        let mut scheduler_info = col.scheduler_info()?;
+        scheduler_info.timing.next_day_at = now.adding_secs(60);
+        col.state.scheduler_info = Some(scheduler_info);
         card.ctype = CardType::Relearn;
         card.queue = CardQueue::Learn;
         card.due = now.0 as i32;
         card.interval = 1;
         card.lapses = 1;
-        card.remaining_steps = 0;
+        card.remaining_steps = 1;
         card.memory_state = Some(FsrsMemoryState {
             stability: 0.0001,
             stability_internal: 0.0001,
@@ -2315,8 +2462,12 @@ pub(crate) mod test {
         card.last_review_time = Some(now.adding_secs(-105));
         col.storage.update_card(&card)?;
 
-        let revlogs_before = col.storage.get_revlog_entries_for_card(card.id)?.len();
         let states = col.get_scheduling_states(card.id)?;
+        let IntervalKind::InSecs(scheduled_secs) = states.good.interval_kind() else {
+            panic!("expected a short model interval, got {:?}", states.good);
+        };
+        assert!((1_800..43_200).contains(&scheduled_secs));
+
         col.answer_card(&mut CardAnswer {
             card_id: card.id,
             current_state: states.current,
@@ -2333,18 +2484,22 @@ pub(crate) mod test {
             from_queue: true,
         })?;
 
-        let revlogs_after = col.storage.get_revlog_entries_for_card(card.id)?.len();
-        assert_eq!(revlogs_after, revlogs_before + 1);
+        let revlogs = col.storage.get_revlog_entries_for_card(card.id)?;
+        assert_eq!(revlogs.len(), 1);
+        assert_eq!(revlogs[0].interval, -(scheduled_secs as i32));
         let card = col.storage.get_card(card.id)?.unwrap();
         assert_eq!(card.reps, 1);
         assert_eq!(card.ctype, CardType::Relearn);
+        assert_eq!(card.queue, CardQueue::Review);
+        assert_eq!(card.remaining_steps, 0);
+        assert_eq!(card.review_step_secs, Some(scheduled_secs));
         Ok(())
     }
 
     #[test]
-    fn fractional_scheduling_obeys_same_day_setting_with_empty_steps() -> Result<()> {
+    fn fractional_scheduling_obeys_same_day_setting_when_no_preset_step_applies() -> Result<()> {
         for allow_same_day in [false, true] {
-            for skip_learning_queues in [false, true] {
+            for skip_learning_queue in [false, true] {
                 let mut col = Collection::new();
                 col.set_config_bool(BoolKey::Fsrs, true, false)?;
                 col.set_config_bool(
@@ -2354,13 +2509,13 @@ pub(crate) mod test {
                 )?;
                 col.set_config_bool(
                     BoolKey::FsrsLearningQueuesDisabled,
-                    skip_learning_queues,
+                    skip_learning_queue,
                     false,
                 )?;
                 col.update_default_deck_config(|config| {
                     config.fsrs_version = FsrsVersion::Seven as i32;
-                    config.learn_steps = vec![];
-                    config.relearn_steps = vec![];
+                    config.learn_steps.clear();
+                    config.relearn_steps.clear();
                 });
                 NoteAdder::basic(&mut col).add(&mut col);
                 let mut card = col.get_first_card();
@@ -2389,10 +2544,14 @@ pub(crate) mod test {
                     // RWKV-Curve supplies unrounded intervals through this same path.
                     let states = col.scheduling_states_with_intervals(
                         card.id,
-                        [Some(0.1), Some(0.2), Some(0.3), Some(0.4)],
+                        [Some(0.125), Some(0.25), Some(0.375), Some(0.4375)],
                     )?;
-                    for state in [states.again, states.hard, states.good, states.easy] {
-                        if allow_same_day && !skip_learning_queues {
+                    for (state, expected_secs) in
+                        [states.again, states.hard, states.good, states.easy]
+                            .into_iter()
+                            .zip([10_800, 21_600, 32_400, 37_800])
+                    {
+                        if allow_same_day {
                             let learning = match state {
                                 CardState::Normal(NormalState::Learning(learning)) => learning,
                                 CardState::Normal(NormalState::Relearning(relearning)) => {
@@ -2400,13 +2559,11 @@ pub(crate) mod test {
                                 }
                                 _ => panic!("expected a short-term state: {state:?}"),
                             };
-                            assert!(learning.scheduled_secs > 0);
-                            assert!(learning.scheduled_secs < 43_200);
+                            assert_eq!(learning.scheduled_secs, expected_secs);
+                            assert_eq!(learning.remaining_steps, 0);
                         } else {
                             let CardState::Normal(NormalState::Review(review)) = state else {
-                                panic!(
-                                    "expected Review for {card_type:?}, same-day={allow_same_day}, skip={skip_learning_queues}: {state:?}"
-                                );
+                                panic!("expected day-based Review for {card_type:?}: {state:?}");
                             };
                             assert!(review.scheduled_days >= 1);
                         }
@@ -2418,7 +2575,7 @@ pub(crate) mod test {
     }
 
     #[test]
-    fn fsrs_learning_queue_bypass_keeps_rwkv_relearning_answer_in_review_queue() -> Result<()> {
+    fn rwkv_relearning_graduates_on_a_day_interval_after_the_final_step() -> Result<()> {
         let mut col = Collection::new();
         col.set_config_bool(BoolKey::Fsrs, true, false)?;
         col.set_config_bool(BoolKey::FsrsShortTermWithStepsEnabled, true, false)?;
@@ -2428,27 +2585,20 @@ pub(crate) mod test {
             config.fsrs_params_7 = low_retention_fsrs7_params();
             config.desired_retention = 0.65;
             config.learn_steps = vec![1.0, 10.0];
-            config.relearn_steps = vec![10.0];
+            config.relearn_steps = vec![1.0, 10.0];
         });
 
         let nt = col.get_notetype_by_name("Basic")?.unwrap();
         let mut note = nt.new_note();
         col.add_note(&mut note, DeckId(1))?;
-        let new_card = col.get_first_card();
-        let states = col.get_scheduling_states(new_card.id)?;
-        assert!(matches!(
-            states.good,
-            CardState::Normal(NormalState::Review(_))
-        ));
-
         let now = TimestampSecs::now();
-        let mut relearn_card = new_card;
+        let mut relearn_card = col.get_first_card();
         relearn_card.ctype = CardType::Relearn;
         relearn_card.queue = CardQueue::Learn;
         relearn_card.due = now.0 as i32;
         relearn_card.interval = 1;
         relearn_card.lapses = 1;
-        relearn_card.remaining_steps = 0;
+        relearn_card.remaining_steps = 1;
         relearn_card.memory_state = Some(FsrsMemoryState {
             stability: 0.0001,
             stability_internal: 0.0001,
@@ -2458,14 +2608,8 @@ pub(crate) mod test {
         relearn_card.last_review_time = Some(now.adding_secs(-105));
         col.storage.update_card(&relearn_card)?;
 
-        let states = col.get_scheduling_states(relearn_card.id)?;
-        assert!(matches!(
-            states.again,
-            CardState::Normal(NormalState::Review(_))
-        ));
-
-        col.update_default_deck_config(|config| config.relearn_steps = vec![]);
-        let states = col.get_scheduling_states(relearn_card.id)?;
+        let states =
+            col.scheduling_states_with_intervals(relearn_card.id, [None, None, Some(1.0), None])?;
         assert!(matches!(
             states.good,
             CardState::Normal(NormalState::Review(_))

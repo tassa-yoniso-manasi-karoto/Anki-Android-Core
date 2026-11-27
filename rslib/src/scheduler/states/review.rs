@@ -4,6 +4,7 @@
 use super::button_intervals::button_intervals;
 use super::button_intervals::ButtonInterval;
 use super::button_intervals::DayRule;
+use super::button_intervals::FuzzedDays;
 use super::interval_kind::IntervalKind;
 use super::CardState;
 use super::LearnState;
@@ -66,8 +67,7 @@ impl ReviewState {
 
     pub(crate) fn next_states(self, ctx: &StateContext) -> SchedulingStates {
         if let Some(states) = &ctx.fsrs_next_states {
-            let again_step = ctx.fsrs_uses_learning_queues()
-                && ctx.relearn_steps.again_delay_secs_learn().is_some();
+            let again_step = ctx.relearn_steps.again_delay_secs_learn().is_some();
             let intervals = button_intervals(
                 ctx,
                 [
@@ -84,11 +84,11 @@ impl ReviewState {
                            answer: fn(Self, u32, i32, &StateContext) -> ReviewState|
              -> CardState {
                 match interval {
-                    Some(ButtonInterval::Days {
+                    Some(ButtonInterval::InDays(FuzzedDays {
                         days,
                         fuzz_delta_days,
-                    }) => answer(self, days, fuzz_delta_days, ctx).into(),
-                    Some(ButtonInterval::Secs(scheduled_secs)) => {
+                    })) => answer(self, days, fuzz_delta_days, ctx).into(),
+                    Some(ButtonInterval::InSecs(scheduled_secs)) => {
                         let review = answer(self, 1, 0, ctx);
                         RelearnState {
                             learning: LearnState {
@@ -174,12 +174,7 @@ impl ReviewState {
             leeched,
             memory_state,
         };
-        let again_delay = if ctx.fsrs_uses_learning_queues() {
-            ctx.relearn_steps.again_delay_secs_learn()
-        } else {
-            None
-        };
-        if let Some(again_delay) = again_delay {
+        if let Some(again_delay) = ctx.relearn_steps.again_delay_secs_learn() {
             RelearnState {
                 learning: LearnState {
                     remaining_steps: ctx.relearn_steps.remaining_for_failed(),
@@ -190,10 +185,10 @@ impl ReviewState {
                 review: again_review,
             }
             .into()
-        } else if let Some(ButtonInterval::Secs(scheduled_secs)) = interval {
+        } else if let Some(ButtonInterval::InSecs(scheduled_secs)) = interval {
             RelearnState {
                 learning: LearnState {
-                    remaining_steps: ctx.relearn_steps.remaining_for_failed(),
+                    remaining_steps: 0,
                     scheduled_secs,
                     elapsed_secs: 0,
                     memory_state,

@@ -23,6 +23,7 @@ Last reviewed: 2026-10-28.
 - [Anki: mobile-support reply](https://discord.com/channels/368267295601983490/1347982145418694747/1553731488997052537)
 - [Reddit: fork description](https://www.reddit.com/r/Anki/comments/1w0p9qc/comment/paqq1oe/)
 - [SRS benchmark: RWKV features](https://github.com/open-spaced-repetition/srs-benchmark#features-note)
+- GitHub, 2026-10-31 — [FSRS7-Instant experiment](https://github.com/open-spaced-repetition/srs-benchmark/pull/360)
 
 ## Table of contents
 
@@ -35,6 +36,7 @@ Last reviewed: 2026-10-28.
   - [Does RWKV adapt to different users and subjects?](#does-rwkv-adapt-to-different-users-and-subjects)
 - [2. RWKV-Instant and RWKV-Curve](#2-rwkv-instant-and-rwkv-curve)
   - [How do RWKV-Instant and RWKV-Curve differ?](#how-do-rwkv-instant-and-rwkv-curve-differ)
+  - [Why does fresh review information matter?](#why-does-fresh-review-information-matter)
   - [How do intervals and desired retention fit in?](#how-do-intervals-and-desired-retention-fit-in)
   - [How do answer buttons affect the model?](#how-do-answer-buttons-affect-the-model)
 - [3. Collection, deck, and preset scope](#3-collection-deck-and-preset-scope)
@@ -161,6 +163,24 @@ RWKV-Curve exposes the model through interval-producing behavior. It is the
 closer fit for a user who wants a conventional interval display while still
 using RWKV's learned representation. This distinction is also illustrated in
 the [RWKV-Curve/Instant discussion](https://discord.com/channels/368267295601983490/1526305928603766784/1552363440973025311).
+
+### Why does fresh review information matter?
+
+An experimental
+[FSRS7-Instant study](https://github.com/open-spaced-repetition/srs-benchmark/pull/360)
+keeps FSRS-7's formula and updates its 34 parameters after each review. On users
+1–300, it reports 7.1% lower per-user mean LogLoss than FSRS-7 when predictions
+use parameters updated up to review time (0.3269 versus 0.3519). When predictions
+instead use parameters from just after the card's previous review, the reported
+change is +0.4%, with the 95% confidence interval for the paired LogLoss
+difference including zero. The scheduling-time comparison therefore shows no
+comparable improvement.
+
+These results support the value of fresh review information for predicting
+current retrievability. They remain experimental prediction-accuracy results;
+they do not measure achieved retention or review workload. For the practical
+effect on the displayed count, see
+[How should I interpret the due count in RWKV-Instant?](FAQ.md#how-should-i-interpret-the-due-count-in-rwkv-instant)
 
 ### Which model does RWKV-Instant use?
 
@@ -304,9 +324,10 @@ The interval rules have a few exceptions:
 
 - Disabling review fuzz leaves the load balancer without a range of days to
   choose from, so it cannot spread reviews across days even if its switch is on.
-- Curve's generated intraday intervals below 12 hours use exact seconds when
-  same-day reviews and learning queues are enabled. Neither setting applies to
-  those intraday intervals or configured learning/relearning step delays.
+- Curve uses seconds for generated intervals below 12 hours in the learning
+  queues or below one day in the Review queue. Same-day reviews must be enabled
+  for generated short intervals. Review fuzz and load balancing apply to
+  whole-day review intervals.
 - Day-based intervals below 2.5 days receive no fuzz. Curve's Again interval
   when answering a review card is also clamped without fuzz or load balancing.
 
@@ -332,31 +353,19 @@ make the final count differ from a simple cap.
 
 ### Can RWKV-Instant repeat a card when same-day reviews are disabled?
 
-Turning off **Allow same day review for (re)learning steps** prevents
-RWKV-Instant from showing a card already answered that scheduler day, with or
-without FSRS. This also applies when **Skip learning/relearning queues with
-FSRS/RWKV** is enabled. With the switch on, both repeat-spacing minimums must
-still be met. The former RWKV-specific same-day switch has been removed; its
-saved value no longer blocks repeats.
+Turning off **Allow same day review for (re)learning steps** blocks ordinary
+same-day repeats selected by RWKV-Instant. It also makes FSRS and RWKV-Curve
+schedule generated intervals in whole days. Configured learning and
+relearning steps still apply.
 
-**Allow same day review for (re)learning steps** defaults to on. An explicitly
-saved off choice is preserved. It also controls generated short-term
-learning/relearning intervals for FSRS-7 and RWKV-Curve.
-With empty steps, or after the final configured step, turning it off schedules
-generated intervals as review states of at least one day. Configured steps still
-apply while learning/relearning queues are enabled; **Skip learning/relearning
-queues with FSRS/RWKV** bypasses those steps as well.
-
-If you want manual steps such as `1m 10m` for learning or `10m` for relearning to
-run, leave **Skip learning/relearning queues with FSRS/RWKV** off (its default).
-Turning it on with FSRS active bypasses these delays for new, learning, review,
-and relearning cards; answers schedule Review states directly. The configured
-step lists are kept. Turning it off makes them available again, but cards already
-graduated to Review are not automatically moved back into learning. With FSRS
-disabled, SM2 still follows its configured steps regardless of this bypass.
+**Skip learning and relearning queues with FSRS/RWKV** determines where the
+steps go. Turn it on to schedule a preset `10m` step as a review due in ten
+minutes. Generated intervals under one day also use Review when same-day
+reviews are enabled. In Review, these cards follow the selected review order,
+daily review limits, and applicable Instant spacing rules.
 
 Same-day Again answers do not add another lapse or trigger leech handling,
-regardless of queue skipping or scheduler. This also covers rescheduling filtered
+across queue settings and schedulers. This also covers rescheduling filtered
 decks and **Grade Now**. A review card's first answer of a scheduler day still
 adds a lapse when answered Again; later answers that day do not, even after an
 earlier successful answer. All answers remain in review history and update the
@@ -374,18 +383,20 @@ minimums also apply to learning/relearning selection, including Learn ahead:
 flowchart TD
     A{"Scheduling path"}
 
-    A -->|FSRS-7 / RWKV-Curve| B{"Skip learning/relearning queues On?"}
-    B -->|Yes| C["Schedule directly as Review<br/>Minimum interval: 1 day"]
-    B -->|No| D{"Does a configured learning/relearning<br/>step apply to this answer?"}
+    A -->|FSRS-7 / RWKV-Curve| D{"Does a preset step<br/>apply to this answer?"}
     D -->|Yes| E["Use the configured step delay"]
     D -->|No| F{"Allow same day review for<br/>(re)learning steps On?"}
-    F -->|No| C
-    F -->|Yes| G{"Generated interval below 12 hours?"}
-    G -->|Yes| H["Use learning/relearning queue<br/>with the generated delay"]
+    F -->|No| C["Schedule as Review<br/>Minimum interval: 1 day"]
+    F -->|Yes| G{"Under the queue's short-interval cutoff?<br/>12 hours in learning, one day in Review"}
+    G -->|Yes| H["Use the generated delay"]
     G -->|No| C
 
-    E --> Q{"RWKV-Instant enabled?"}
-    H --> Q
+    E --> B{"Skip learning and<br/>relearning queues?"}
+    H --> B
+    B -->|Yes| R["Schedule a timed review"]
+    B -->|No| S["Use a learning or relearning queue"]
+    R --> Q{"RWKV-Instant enabled?"}
+    S --> Q
     Q -->|No| P
     Q -->|Yes| L
 
@@ -408,14 +419,10 @@ Learn ahead would offer it early. Waiting preserves the card's saved interval
 and learning steps. Learning cards continue to follow those intervals; Instant's
 recall threshold is not added to their selection rules.
 
-**Allow same day review for (re)learning steps** defaults to on and is the sole
-same-day repeat switch for Instant. Its saved off choice is preserved; the
-former per-preset RWKV switch is ignored. The spacing guards and other queue
-conditions must still be satisfied.
-Configured learning/relearning steps may still repeat while queues are enabled.
-Enabling **Skip learning/relearning queues with FSRS/RWKV** bypasses these
-steps; RWKV-Instant can still admit an eligible same-day repeat even when the
-card's stored review due day is in the future.
+**Allow same day review for (re)learning steps** defaults to on. RWKV-Instant
+can select ordinary same-day reviews through its recall and spacing rules,
+including cards with a future stored review day. For cards with a timed step
+in Review, the due time and spacing rules determine eligibility.
 
 ### Does RWKV override standard sibling burying?
 

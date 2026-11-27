@@ -18,9 +18,11 @@ from typing import Any, cast
 
 from anki import scheduler_pb2
 from aqt.rwkv_answer_time import (
+    ANSWER_TIME_THRESHOLDS_SECONDS,
     RwkvAnswerTimePrediction,
     answer_time_prediction_from_native,
 )
+from aqt.rwkv_history import NativeReviewInputs
 from aqt.rwkv_scheduler import (
     RwkvBackendCacheSnapshot,
     RwkvButtonProbabilities,
@@ -805,12 +807,20 @@ class _RustRwkvRuntime:
     ) -> Sequence[RwkvAnswerTimePrediction | None]:
         """Answer times of query requests from the optional answer-time head;
         None without the head or for a query on the card's last review day."""
-        predict = getattr(self._process, "predict_answer_times", None)
+        predict = getattr(self._process, "predict_answer_times_with_thresholds", None)
+        with_thresholds = callable(predict)
+        if not with_thresholds:
+            predict = getattr(self._process, "predict_answer_times", None)
         if not callable(predict) or not self.has_answer_time_head():
             return [None] * len(requests)
         rows = [_rust_prediction_row(request) for request in requests]
         with self._locked_process():
-            outputs = predict(rows, [list(row) for row in history_features])
+            history = [list(row) for row in history_features]
+            outputs = (
+                predict(rows, history, list(ANSWER_TIME_THRESHOLDS_SECONDS))
+                if with_thresholds
+                else predict(rows, history)
+            )
         if len(outputs) != len(requests):
             raise ValueError("RWKV Rust answer-time prediction count mismatch")
         return [answer_time_prediction_from_native(output) for output in outputs]
@@ -1346,6 +1356,15 @@ class _RustRwkvRuntime:
         )
         if not callable(forecast):
             raise ValueError("RWKV Rust runtime does not support Instant forecasts")
+
+        def step_due_millis(card: RwkvForecastCardInput) -> int:
+            review_input = card.review_input
+            if review_input.review_step_due_secs is not None:
+                return (review_input.review_step_due_secs - day_start_secs) * 1000
+            if review_input.card_queue == 1:
+                return (int(review_input.card_due or 0) - day_start_secs) * 1000
+            return int(card.due_day or 0) * 86_400_000
+
         rows = [
             (
                 _workload_input_row(card.review_input),
@@ -1354,11 +1373,7 @@ class _RustRwkvRuntime:
                 float(card.desired_retention),
                 intervening_reviews.get(card.review_input.identity.card_id),
                 int(card.review_input.card_queue or 0),
-                (
-                    (int(card.review_input.card_due or 0) - day_start_secs) * 1000
-                    if card.review_input.card_queue == 1
-                    else int(card.due_day or 0) * 86_400_000
-                ),
+                step_due_millis(card),
                 int(card.review_input.remaining_steps or 0),
                 max(0, int(card.review_input.card_due or 0)),
                 card.review_input.fsrs_memory_state,
@@ -1804,8 +1819,35 @@ def _packed_warm_up_reviews(reviews: Sequence[RwkvReviewInput]) -> bytes:
             len(reviews),
         )
     )
-    for review_input in reviews:
-        payload.extend(_packed_review_input_row(review_input))
+    if isinstance(reviews, NativeReviewInputs):
+        # Canonical answers carry every optional integer (bits 0–8), including
+        # the -1 elapsed sentinel for a first review, and no retention targets.
+        pack = _PACKED_PREDICTION_REQUEST_ROW.pack
+        for row in reviews.rows:
+            payload.extend(
+                pack(
+                    0x1FF,
+                    row.card_id,
+                    row.note_id,
+                    row.deck_id,
+                    row.preset_id,
+                    False,
+                    row.ease,
+                    row.duration_millis,
+                    row.card_type,
+                    row.day_offset,
+                    row.elapsed_days,
+                    row.elapsed_seconds,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    True,
+                )
+            )
+    else:
+        for review_input in reviews:
+            payload.extend(_packed_review_input_row(review_input))
     return bytes(payload)
 
 

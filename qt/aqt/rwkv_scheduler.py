@@ -59,6 +59,7 @@ from aqt.rwkv_answer_time import (
     ANSWER_TIME_FEATURES,
     RwkvAnswerTimePrediction,
     answer_time_card_info_rows,
+    answer_time_recall_curve,
 )
 from aqt.rwkv_model import RwkvRuntimeModels
 
@@ -199,6 +200,7 @@ _MAX_RWKV_REVIEW_REFRESH_INTERVAL = 10_000
 _RWKV_REVIEW_PREDICTION_CACHE_LIMIT = 32768
 _RWKV_REVIEW_INPUT_BATCH_CACHE_ATTR = "_rwkv_review_input_batch_cache"
 _RWKV_REVIEW_INPUT_BATCH_CACHE_LIMIT = 4
+_RWKV_EXACT_QUEUE_INPUT_CACHE_LIMIT = 32_768
 _FSRS_REVIEW_RETRIEVABILITY_CACHE_TABLE = "search_stats_fsrs_review_retrievability"
 _RWKV_REVIEW_RETRIEVABILITY_CACHE_TABLE = "search_stats_rwkv_review_retrievability"
 _RWKV_REVIEW_UNDO_LIMIT = 30
@@ -334,6 +336,11 @@ _reviewer_backend_revalidation_candidates: dict[
 ] = {}
 _reviewer_backend_prepared_learning_restarts: dict[tuple[int, int], dict[int, int]] = {}
 _reviewer_backend_warmup_pending_generations: dict[tuple[int, int], int] = {}
+# Keys whose resident state a temporary operation (forecast, simulation,
+# calibration) has taken out. Each operation removes its own key when it ends,
+# so runtime resets leave this set alone.
+_reviewer_backend_temporary_operation_keys: set[tuple[int, int]] = set()
+_RWKV_STATE_CACHE_RECOVERY_DEFERRED_ATTR = "_rwkv_state_cache_recovery_deferred"
 _reviewer_backend_cold_fallback_generations: dict[tuple[int, int], int] = {}
 _rwkv_memorised_history_identity_cache: dict[
     tuple[int, int],
@@ -462,6 +469,7 @@ class RwkvReviewInput:
     fsrs_historical_retention: float | None = None
     remaining_steps: int | None = None
     in_filtered_deck: bool = False
+    review_step_due_secs: int | None = None
 
 
 @dataclass(frozen=True)
@@ -745,7 +753,7 @@ class RwkvStashedCacheSnapshot:
 
 @dataclass(frozen=True)
 class RwkvHistoricalReviewInputs:
-    reviews: list[RwkvReviewInput]
+    reviews: Sequence[RwkvReviewInput]
     review_ids: list[int]
     previous_review_id_by_card: dict[int, int]
     previous_interval_days_by_card: dict[int, int]
@@ -3669,6 +3677,7 @@ def set_reviewer_backend(
         _rwkv_review_queue_score_generations.clear()
         _rwkv_review_queue_score_config_keys.clear()
         _rwkv_review_input_batch_module_cache.clear()
+        _cached_rwkv_queue_input.cache_clear()
         _rwkv_review_queue_collection_key = None
         _reviewer_backend = backend
         _reviewer_backend_assignment_generation += 1
@@ -4054,6 +4063,7 @@ def _claim_reviewer_backend_temporary_operation(
             previous_identity = _reviewer_backend_warmup_states.pop(key, None)
             _rwkv_memorised_history_identity_cache.pop(key, None)
             _reviewer_backend_warmup_pending_generations[key] = generation
+            _reviewer_backend_temporary_operation_keys.add(key)
 
         claimed = True
         return _ReviewerBackendTemporaryOperation(
@@ -4117,6 +4127,79 @@ def _finish_reviewer_backend_temporary_operation(
             )
 
 
+def _end_reviewer_backend_temporary_operation_hold(
+    operation: _ReviewerBackendTemporaryOperation,
+) -> tuple[object, str, bool] | None:
+    """Release the operation's key; return a recovery deferred meanwhile."""
+
+    mw = getattr(operation.reviewer, "mw", None)
+    with _reviewer_backend_state_lock:
+        _reviewer_backend_temporary_operation_keys.discard(operation.key)
+        deferred = getattr(mw, _RWKV_STATE_CACHE_RECOVERY_DEFERRED_ATTR, None)
+        if deferred is None:
+            return None
+        setattr(mw, _RWKV_STATE_CACHE_RECOVERY_DEFERRED_ATTR, None)
+    reason, allow_during_review = deferred
+    return mw, reason, allow_during_review
+
+
+def _defer_rwkv_state_recovery_while_held(
+    mw: object,
+    *,
+    reason: str,
+    allow_during_review: bool,
+) -> bool:
+    """Remember a recovery request while a temporary operation holds the state.
+
+    Recovering now would show a modal dialog whose worker waits on the
+    execution lock until the operation ends, then usually finds the state
+    restored. The operation re-issues the request when it ends instead.
+    """
+
+    with _reviewer_backend_state_lock:
+        key = _reviewer_backend_warmup_key(SimpleNamespace(mw=mw))
+        if key is None or key not in _reviewer_backend_temporary_operation_keys:
+            return False
+        previous = getattr(mw, _RWKV_STATE_CACHE_RECOVERY_DEFERRED_ATTR, None)
+        if previous is not None:
+            allow_during_review = allow_during_review or previous[1]
+        setattr(
+            mw,
+            _RWKV_STATE_CACHE_RECOVERY_DEFERRED_ATTR,
+            (reason, allow_during_review),
+        )
+    logger.debug(
+        "RWKV state recovery deferred while a temporary operation holds the state: reason=%s",
+        reason,
+    )
+    return True
+
+
+def _reissue_deferred_rwkv_state_recovery(
+    mw: object,
+    reason: str,
+    allow_during_review: bool,
+) -> None:
+    def reissue() -> None:
+        logger.info(
+            "RWKV state recovery re-requested after temporary operation: reason=%s",
+            reason,
+        )
+        _request_rwkv_state_cache_recovery(
+            mw,
+            reason=reason,
+            allow_during_review=allow_during_review,
+            refresh_when_ready=True,
+        )
+
+    try:
+        _run_on_main(mw, reissue)
+    except Exception:
+        logger.exception(
+            "failed to re-request deferred RWKV state recovery: reason=%s", reason
+        )
+
+
 @contextmanager
 def _temporary_reviewer_backend_operation(
     reviewer: object,
@@ -4159,15 +4242,23 @@ def _temporary_reviewer_backend_operation(
                     restored=state_safe,
                 )
             finally:
+                deferred_recovery = None
                 try:
-                    _reviewer_backend_execution_lock.release()
+                    deferred_recovery = _end_reviewer_backend_temporary_operation_hold(
+                        operation
+                    )
                 finally:
-                    if previous_prediction_backend is None:
-                        delattr(_reviewer_backend_prediction_local, "backend")
-                    else:
-                        _reviewer_backend_prediction_local.backend = (
-                            previous_prediction_backend
-                        )
+                    try:
+                        _reviewer_backend_execution_lock.release()
+                    finally:
+                        if previous_prediction_backend is None:
+                            delattr(_reviewer_backend_prediction_local, "backend")
+                        else:
+                            _reviewer_backend_prediction_local.backend = (
+                                previous_prediction_backend
+                            )
+                        if deferred_recovery is not None:
+                            _reissue_deferred_rwkv_state_recovery(*deferred_recovery)
 
 
 def configure_reviewer_backend_from_environment() -> bool:
@@ -5805,11 +5896,11 @@ def _prepare_current_deck_review_queue_scores(
     *,
     reason: str,
     allow_historical_rebuild: bool = True,
-) -> None:
+) -> bool:
     deck_id = _current_deck_id(reviewer)
     if deck_id is None:
         _clear_rwkv_review_queue_scores(reviewer)
-        return
+        return True
 
     deck_config = _deck_config_for_deck_id(reviewer, deck_id)
     if not (
@@ -5817,9 +5908,9 @@ def _prepare_current_deck_review_queue_scores(
         and _rwkv_review_instant_order_enabled(deck_config)
     ):
         _clear_rwkv_review_queue_scores(reviewer, deck_id)
-        return
+        return True
 
-    _prepare_rwkv_review_scores_for_deck(
+    return _prepare_rwkv_review_scores_for_deck(
         reviewer=reviewer,
         deck_id=deck_id,
         deck_config=deck_config,
@@ -5832,15 +5923,16 @@ def prepare_current_deck_review_queue_scores(
     mw: object,
     *,
     reason: str = "deck counts",
-) -> None:
+) -> bool:
     """Prepare transient RWKV review scores before deck counts are queried.
 
     This path may restore a valid local cache, but historical recovery is
     scheduled separately so an ordinary count query cannot monopolize the
-    collection worker for a full replay.
+    collection worker for a full replay. Return False if scoring is busy and
+    the caller should retry.
     """
 
-    _prepare_current_deck_review_queue_scores(
+    return _prepare_current_deck_review_queue_scores(
         SimpleNamespace(mw=mw),
         reason=reason,
         allow_historical_rebuild=False,
@@ -5851,8 +5943,8 @@ def prepare_reviewer_queue_order(reviewer: object) -> None:
     """Prepare transient RWKV review ordering scores for the current deck."""
 
     required_generation = _reviewer_queue_order_refresh_required_generation(reviewer)
-    _prepare_current_deck_review_queue_scores(reviewer, reason="review queue")
-    if required_generation is not None:
+    settled = _prepare_current_deck_review_queue_scores(reviewer, reason="review queue")
+    if settled and required_generation is not None:
         _clear_reviewer_queue_order_refresh_required(
             reviewer,
             through_generation=required_generation,
@@ -7499,6 +7591,9 @@ def clear_deck_browser_rwkv_count_scores(mw: object) -> None:
         clear_scores()
 
 
+_RWKV_DECK_BROWSER_STALE_RETRIES = 2
+
+
 def prepare_deck_browser_rwkv_counts_incrementally(
     mw: object,
     deck_ids: Sequence[int],
@@ -7506,8 +7601,14 @@ def prepare_deck_browser_rwkv_counts_incrementally(
     should_continue: Callable[[], bool],
     on_update: Callable[[int, DeckTreeNode | None], None],
     on_done: Callable[[bool], None] | None = None,
+    on_unavailable: Callable[[int, str], None] | None = None,
 ) -> None:
-    """Score deck scopes, reporting if unresolved loading state may be cleared."""
+    """Score deck scopes, reporting if unresolved loading state may be cleared.
+
+    ``on_update(deck_id, None)`` means RWKV does not apply to the scope, so the
+    due-date count is correct. ``on_unavailable(deck_id, reason)`` means RWKV
+    should apply but its count could not be computed.
+    """
 
     reviewer = SimpleNamespace(mw=mw)
     taskman = getattr(mw, "taskman", None)
@@ -7543,13 +7644,23 @@ def prepare_deck_browser_rwkv_counts_incrementally(
         if on_done is not None:
             on_done(clear_pending)
 
-    def fail(stage: str) -> None:
+    def mark_unavailable(deck_id: int, reason: str) -> None:
+        logger.info(
+            "RWKV deck browser count unavailable: deck_id=%s reason=%s",
+            deck_id,
+            reason,
+        )
+        if on_unavailable is not None:
+            on_unavailable(deck_id, reason)
+
+    def fail(stage: str, deck_id: int) -> None:
         if not should_continue():
             logger.debug("RWKV deck browser count %s cancelled", stage)
             finish()
             return
         logger.exception("RWKV deck browser count %s failed", stage)
-        finish(clear_pending=True)
+        mark_unavailable(deck_id, "error")
+        prepare_next_deck()
 
     def prepare_next_deck() -> None:
         if not should_continue():
@@ -7559,7 +7670,9 @@ def prepare_deck_browser_rwkv_counts_incrementally(
         if deck_id is None:
             finish()
             return
+        prepare_deck(deck_id, _RWKV_DECK_BROWSER_STALE_RETRIES)
 
+    def prepare_deck(deck_id: int, retries_left: int) -> None:
         def prepare() -> tuple[RwkvReviewQueueOrderAsyncWork | None, bool]:
             if not should_continue():
                 return None, False
@@ -7579,7 +7692,7 @@ def prepare_deck_browser_rwkv_counts_incrementally(
             try:
                 work, loading = future.result()
             except Exception:
-                fail("preparation")
+                fail("preparation", deck_id)
                 return
             if work is None:
                 if loading:
@@ -7590,7 +7703,10 @@ def prepare_deck_browser_rwkv_counts_incrementally(
                         deck_id,
                     )
                 elif should_continue():
-                    on_update(deck_id, None)
+                    if _rwkv_score_prewarm_applies(reviewer, deck_id):
+                        mark_unavailable(deck_id, "scores_not_prepared")
+                    else:
+                        on_update(deck_id, None)
                 prepare_next_deck()
                 return
             if not should_continue():
@@ -7604,7 +7720,7 @@ def prepare_deck_browser_rwkv_counts_incrementally(
                 try:
                     result = future.result()
                 except Exception:
-                    fail("scoring")
+                    fail("scoring", deck_id)
                     return
                 if not should_continue():
                     finish()
@@ -7791,15 +7907,20 @@ def prepare_deck_browser_rwkv_counts_incrementally(
                     try:
                         tree = future.result()
                     except Exception:
-                        fail("installation")
+                        fail("installation", deck_id)
                         return
-                    if should_continue():
-                        if tree is not None:
-                            updated_scopes += 1
-                            if first_update_elapsed_ms is None:
-                                first_update_elapsed_ms = (
-                                    time.monotonic() - start
-                                ) * 1000
+                    if not should_continue():
+                        prepare_next_deck()
+                        return
+                    if tree is None:
+                        if retries_left > 0:
+                            prepare_deck(deck_id, retries_left - 1)
+                            return
+                        mark_unavailable(deck_id, "stale_after_retries")
+                    else:
+                        updated_scopes += 1
+                        if first_update_elapsed_ms is None:
+                            first_update_elapsed_ms = (time.monotonic() - start) * 1000
                         on_update(result.deck_id, tree)
                     prepare_next_deck()
 
@@ -7810,6 +7931,22 @@ def prepare_deck_browser_rwkv_counts_incrementally(
         run_in_background(prepare, prepared, uses_collection=True)
 
     prepare_next_deck()
+
+
+def _rwkv_score_prewarm_applies(reviewer: object, deck_id: int) -> bool:
+    """Whether RWKV counts are expected for this scope (backend and preset)."""
+
+    if _reviewer_backend is None:
+        configure_reviewer_backend_from_environment()
+    backend = _reviewer_backend
+    if backend is None or not callable(
+        getattr(backend, "cached_review_input_predictions", None)
+    ):
+        return False
+    deck_config = _deck_config_for_deck_id(reviewer, deck_id)
+    return isinstance(deck_config, dict) and _rwkv_review_instant_order_enabled(
+        deck_config
+    )
 
 
 def _begin_rwkv_score_prewarm(key: RwkvScorePrewarmKey) -> bool:
@@ -8163,8 +8300,7 @@ def _prepare_rwkv_review_scores_for_deck(
     deck_config: dict[str, object],
     reason: str,
     allow_historical_rebuild: bool,
-) -> None:
-    start = time.monotonic()
+) -> bool:
     if _reviewer_backend is None:
         configure_start = time.monotonic()
         configure_reviewer_backend_from_environment()
@@ -8177,8 +8313,33 @@ def _prepare_rwkv_review_scores_for_deck(
         )
     if _reviewer_backend is None:
         _clear_rwkv_review_queue_scores(reviewer, deck_id)
-        return
+        return True
 
+    # The nested prediction helpers reuse this lock. Without holding it
+    # throughout the refresh, contention can be mistaken for a valid empty
+    # prediction batch and discard installed scores.
+    with _try_reviewer_backend_prediction_access() as backend:
+        if backend is None:
+            return False
+        _refresh_rwkv_review_scores_for_deck(
+            reviewer=reviewer,
+            deck_id=deck_id,
+            deck_config=deck_config,
+            reason=reason,
+            allow_historical_rebuild=allow_historical_rebuild,
+        )
+    return True
+
+
+def _refresh_rwkv_review_scores_for_deck(
+    *,
+    reviewer: object,
+    deck_id: int,
+    deck_config: dict[str, object],
+    reason: str,
+    allow_historical_rebuild: bool,
+) -> None:
+    start = time.monotonic()
     try:
         warmup_start = time.monotonic()
         if allow_historical_rebuild and not rwkv_state_declined(
@@ -8347,6 +8508,14 @@ def has_reviewer_backend() -> bool:
     return configure_reviewer_backend_from_environment()
 
 
+@dataclass(frozen=True)
+class RwkvCardInfo:
+    rows: list[tuple[str, str]]
+    answer_time_recall: list[tuple[int, float, float, float]] = field(
+        default_factory=list
+    )
+
+
 def rwkv_card_info_rows(
     *,
     reviewer: object,
@@ -8356,6 +8525,25 @@ def rwkv_card_info_rows(
     request_retry: Callable[[], None] | None = None,
     wait_for_backend: bool = False,
 ) -> list[tuple[str, str]]:
+    return rwkv_card_info(
+        reviewer=reviewer,
+        card=card,
+        fallback_source=fallback_source,
+        include_after_review=include_after_review,
+        request_retry=request_retry,
+        wait_for_backend=wait_for_backend,
+    ).rows
+
+
+def rwkv_card_info(
+    *,
+    reviewer: object,
+    card: object,
+    fallback_source: str,
+    include_after_review: bool = True,
+    request_retry: Callable[[], None] | None = None,
+    wait_for_backend: bool = False,
+) -> RwkvCardInfo:
     card_id = _card_id(card)
     if not rwkv_review_active(reviewer, card):
         diagnostics = current_reviewer_diagnostics(
@@ -8366,10 +8554,10 @@ def rwkv_card_info_rows(
         if diagnostics is not None:
             if card_id is not None:
                 _set_rwkv_card_info_score(reviewer, card_id, None)
-            return _card_info_diagnostic_rows(diagnostics)
+            return RwkvCardInfo(_card_info_diagnostic_rows(diagnostics))
         if card_id is not None:
             _set_rwkv_card_info_score(reviewer, card_id, None)
-        return []
+        return RwkvCardInfo([])
 
     if _reviewer_backend is None:
         configure_reviewer_backend_from_environment()
@@ -8395,15 +8583,15 @@ def rwkv_card_info_rows(
     diagnostics = _with_card_info_prediction_details(diagnostics)
 
     rows = _card_info_diagnostic_rows(diagnostics)
+    answer_time = None
     if queried_diagnostics is not None and diagnostics.retrievability is not None:
-        rows.extend(
-            _rwkv_card_info_answer_time_rows(
-                reviewer,
-                card,
-                candidate=candidate,
-                wait_for_backend=wait_for_backend,
-            )
+        answer_time = _rwkv_card_info_answer_time_prediction(
+            reviewer,
+            card,
+            candidate=candidate,
+            wait_for_backend=wait_for_backend,
         )
+        rows.extend(answer_time_card_info_rows(answer_time))
     if rwkv_review_enabled(reviewer, card) and _rwkv_runtime_has_curve():
         rows.extend(
             _rwkv_card_info_next_s90_rows(
@@ -8421,16 +8609,19 @@ def rwkv_card_info_rows(
                 wait_for_backend=wait_for_backend,
             )
         )
-    return rows
+    return RwkvCardInfo(
+        rows,
+        answer_time_recall_curve(answer_time, diagnostics.button_probabilities),
+    )
 
 
-def _rwkv_card_info_answer_time_rows(
+def _rwkv_card_info_answer_time_prediction(
     reviewer: object,
     card: object,
     *,
     candidate: RwkvReviewCandidate,
     wait_for_backend: bool,
-) -> list[tuple[str, str]]:
+) -> RwkvAnswerTimePrediction | None:
     """Predicted answer times from the model's optional answer-time head; no
     rows without the head, for a card last reviewed today or a new card."""
     backend = _reviewer_backend
@@ -8438,22 +8629,22 @@ def _rwkv_card_info_answer_time_rows(
     has_head = getattr(backend, "has_answer_time_head", None)
     predict = getattr(backend, "predict_answer_time", None)
     if card_id is None or not callable(has_head) or not callable(predict):
-        return []
+        return None
     if not _rwkv_runtime_has_curve():
         # The head reads the release's state; an instant-only model has none.
-        return []
+        return None
     try:
         if not has_head() or not _prepare_reviewer_backend_for_card_info(reviewer):
-            return []
+            return None
         features = _rwkv_answer_time_history_features(reviewer, card_id)
         if features is None:
-            return []
+            return None
         state_token = _capture_reviewer_backend_prediction_state_token(
             reviewer,
             expected_backend=backend,
         )
         if state_token is None:
-            return []
+            return None
         with _try_reviewer_backend_prediction_access(
             expected_state_token=state_token,
             wait_timeout_seconds=(
@@ -8461,12 +8652,12 @@ def _rwkv_card_info_answer_time_rows(
             ),
         ) as current_backend:
             if current_backend is not backend:
-                return []
+                return None
             prediction = predict(candidate, features)
     except Exception:
         logger.debug("RWKV card info answer time unavailable", exc_info=True)
-        return []
-    return answer_time_card_info_rows(prediction)
+        return None
+    return prediction
 
 
 _rwkv_answer_time_history_cache: tuple[tuple[object, ...], list[float]] | None = None
@@ -10952,12 +11143,15 @@ def _warm_up_reviewer_backend(  # noqa: PLR0911
             progress,
             "Loading RWKV review history...",
         )
+        from aqt.rwkv_srs_benchmark import EmbeddedRwkvReviewerBackend
+
         state_cache_available = _rwkv_state_cache_dir(reviewer) is not None
         history_start = time.monotonic()
         history = _historical_rwkv_review_inputs(
             reviewer,
             progress=progress,
             prepare_recovery_checkpoint=state_cache_available,
+            native_replay=isinstance(backend, EmbeddedRwkvReviewerBackend),
         )
         history_elapsed_ms = (time.monotonic() - history_start) * 1000
         _require_reviewer_backend_warmup_current(is_current)
@@ -13042,6 +13236,24 @@ def request_rwkv_state_cache_recovery(
 ) -> bool:
     """Schedule one visible canonical recovery when resident RWKV state is cold."""
 
+    return _request_rwkv_state_cache_recovery(
+        mw,
+        reason=reason,
+        allow_during_review=allow_during_review,
+        refresh_when_ready=False,
+    )
+
+
+def _request_rwkv_state_cache_recovery(
+    mw: object,
+    *,
+    reason: str,
+    allow_during_review: bool,
+    refresh_when_ready: bool,
+) -> bool:
+    """refresh_when_ready schedules the ready-state view refresh, for a request
+    deferred while a temporary operation held the state."""
+
     if getattr(mw, "_rwkv_model_change_pending", None) is not None:
         return False
     reviewer = SimpleNamespace(mw=mw)
@@ -13050,7 +13262,7 @@ def request_rwkv_state_cache_recovery(
         return False
     if not configure_reviewer_backend_from_environment():
         return False
-    if _rwkv_resident_state_ready(mw):
+    if _rwkv_resident_state_ready(mw) and not refresh_when_ready:
         return False
     if getattr(mw, "_rwkv_state_cache_recovery_failed", False):
         logger.debug(
@@ -13063,6 +13275,10 @@ def request_rwkv_state_cache_recovery(
             "RWKV state recovery request suppressed after decline: reason=%s",
             reason,
         )
+        return False
+    if _defer_rwkv_state_recovery_while_held(
+        mw, reason=reason, allow_during_review=allow_during_review
+    ):
         return False
     if getattr(mw, "_rwkv_state_cache_loading", False) or getattr(
         mw,
@@ -13124,6 +13340,10 @@ def request_rwkv_state_cache_recovery(
                 "RWKV state recovery request suppressed after decline: reason=%s",
                 reason,
             )
+            return
+        if _defer_rwkv_state_recovery_while_held(
+            mw, reason=reason, allow_during_review=allow_during_review
+        ):
             return
         logger.info("RWKV state recovery starting: reason=%s", reason)
         try:
@@ -21960,7 +22180,7 @@ def _rwkv_historical_review_fingerprint(
     )
 
 
-def _historical_rwkv_review_inputs(
+def _historical_rwkv_review_inputs(  # noqa: PLR0913
     reviewer: object,
     *,
     after_review_id: int | None = None,
@@ -21974,6 +22194,7 @@ def _historical_rwkv_review_inputs(
     first_review_elapsed_source: RwkvFirstReviewElapsedSource = RwkvFirstReviewElapsedSource.DECK_CONFIG,
     ignored_review_ids: AbstractSet[int] = frozenset(),
     prepare_recovery_checkpoint: bool = False,
+    native_replay: bool = False,
 ) -> RwkvHistoricalReviewInputs:
     """Build replay inputs for the canonical history, or its suffix.
 
@@ -22023,6 +22244,7 @@ def _historical_rwkv_review_inputs(
                 first_review_elapsed_source=first_review_elapsed_source,
                 ignored_review_ids=ignored_review_ids,
                 prepare_recovery_checkpoint=prepare_recovery_checkpoint,
+                native_replay=native_replay,
                 progress=progress,
             )
             if native_history is not None:
@@ -23525,6 +23747,7 @@ def _ensure_rwkv_review_collection_scope(
         )
         _clear_rwkv_review_queue_score_cache()
         _rwkv_review_input_batch_module_cache.clear()
+        _cached_rwkv_queue_input.cache_clear()
         _rwkv_review_queue_collection_key = collection_key
 
     return collection_key
@@ -27056,14 +27279,16 @@ def _rwkv_review_input_batches_for_deck_review_queue(
         source_size=_rwkv_backend_uint(response, "searched_cards"),
         resolve_dynamic_desired_retentions=True,
         track_elapsed_since=True,
+        reuse_queue_rows=not use_cache,
     )
     input_build = _resolve_dynamic_desired_retentions_for_input_build(
         reviewer,
         input_build,
     )
+    input_build = _rwkv_review_input_batch_with_current_elapsed(input_build)
     if cache_key is not None:
         _cache_rwkv_review_input_batch_build(reviewer, cache_key, input_build)
-    return _rwkv_review_input_batch_with_current_elapsed(input_build)
+    return input_build
 
 
 def _rwkv_review_input_batch_with_current_elapsed(
@@ -27412,6 +27637,7 @@ def _rwkv_review_input_batch_build_from_backend_response(
     source_size: int,
     resolve_dynamic_desired_retentions: bool = False,
     track_elapsed_since: bool = False,
+    reuse_queue_rows: bool = False,
 ) -> RwkvReviewInputBatchBuild:
     if isinstance(response, scheduler_pb2.RwkvReviewInputRowsForCardsResponse):
         return _rwkv_review_input_batch_build_from_backend_proto_response(
@@ -27423,6 +27649,7 @@ def _rwkv_review_input_batch_build_from_backend_response(
             source_size=source_size,
             resolve_dynamic_desired_retentions=resolve_dynamic_desired_retentions,
             track_elapsed_since=track_elapsed_since,
+            reuse_queue_rows=reuse_queue_rows,
         )
 
     inputs_by_batch_size: dict[int, list[tuple[int, RwkvReviewInput]]] = {}
@@ -27489,6 +27716,7 @@ def _rwkv_review_input_batch_build_from_backend_proto_response(
     source_size: int,
     resolve_dynamic_desired_retentions: bool = False,
     track_elapsed_since: bool = False,
+    reuse_queue_rows: bool = False,
 ) -> RwkvReviewInputBatchBuild:
     target_retentions_by_card_id = (
         _dynamic_desired_retention_targets_for_current_retentions(
@@ -27505,11 +27733,17 @@ def _rwkv_review_input_batch_build_from_backend_proto_response(
     elapsed_since_secs_by_card_id: dict[int, int] = {}
     parsed_cards = 0
     eligible_cards = 0
+    # Limit admission as well as storage so a large queue cannot evict its
+    # entire working set on every sequential scan.
+    reusable_rows = _RWKV_EXACT_QUEUE_INPUT_CACHE_LIMIT if reuse_queue_rows else 0
     for row in response.rows:
-        parsed_cards += 1
-        review_input = _rwkv_review_input_from_backend_proto_row(
-            row, target_retentions_by_card_id.get(row.card_id)
+        convert = (
+            _rwkv_queue_input_from_proto_row
+            if parsed_cards < reusable_rows
+            else _rwkv_review_input_from_backend_proto_row
         )
+        parsed_cards += 1
+        review_input = convert(row, target_retentions_by_card_id.get(row.card_id))
         card_id = review_input.identity.card_id
         batch_size = (
             batch_size_override
@@ -27745,6 +27979,7 @@ def _rwkv_review_input_from_backend_row(row: object) -> RwkvReviewInput | None:
         reps=_rwkv_backend_int(row, "reps"),
         lapses=_rwkv_backend_int(row, "lapses"),
         remaining_steps=_rwkv_backend_optional_int(row, "remaining_steps"),
+        review_step_due_secs=_rwkv_backend_optional_int(row, "review_step_due_secs"),
         in_filtered_deck=_rwkv_backend_bool(row, "in_filtered_deck", False),
         day_offset=_rwkv_backend_int(row, "day_offset"),
         current_state_kind=state_kind,
@@ -27776,6 +28011,28 @@ def _rwkv_backend_proto_target_retention(
         if _valid_probability(row.target_retention)
         else _RWKV_DEFAULT_TARGET_RETENTION
     )
+
+
+def _rwkv_queue_input_from_proto_row(
+    row: scheduler_pb2.RwkvReviewInputRowsForCardsResponse.Row,
+    dynamic_target_retention: float | None,
+) -> RwkvReviewInput:
+    if row.HasField("current_elapsed_since_secs"):
+        # The queue recalculates elapsed time from this timestamp after
+        # preparation. Keep every other field in the cache key.
+        static_row = scheduler_pb2.RwkvReviewInputRowsForCardsResponse.Row()
+        static_row.CopyFrom(row)
+        static_row.ClearField("current_elapsed_seconds")
+        row = static_row
+    return _cached_rwkv_queue_input(row.SerializeToString(), dynamic_target_retention)
+
+
+@lru_cache(maxsize=_RWKV_EXACT_QUEUE_INPUT_CACHE_LIMIT)
+def _cached_rwkv_queue_input(
+    row_bytes: bytes, dynamic_target_retention: float | None
+) -> RwkvReviewInput:
+    row = scheduler_pb2.RwkvReviewInputRowsForCardsResponse.Row.FromString(row_bytes)
+    return _rwkv_review_input_from_backend_proto_row(row, dynamic_target_retention)
 
 
 def _rwkv_review_input_from_backend_proto_row(
@@ -27833,6 +28090,9 @@ def _rwkv_review_input_from_backend_proto_row(
         lapses=row.lapses,
         remaining_steps=row.remaining_steps
         if row.HasField("remaining_steps")
+        else None,
+        review_step_due_secs=row.review_step_due_secs
+        if row.HasField("review_step_due_secs")
         else None,
         in_filtered_deck=row.in_filtered_deck,
         day_offset=row.day_offset,

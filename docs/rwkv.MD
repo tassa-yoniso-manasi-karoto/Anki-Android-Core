@@ -47,21 +47,20 @@ than treated as straight lines between search points. Interval extraction starts
 at one second, the earliest supported model evaluation. If recall is already at
 or below the target there, Curve returns a one-second candidate for answer
 intervals and S90 instead of the former one-minute fallback. Live answer
-scheduling then applies the same queue rule as FSRS-7: intervals below 12 hours use exact
-intraday seconds without fuzz only when **Allow same day review for
-(re)learning steps** is enabled and learning queues are enabled. Otherwise,
-generated intervals use day-based review states with a minimum of one day.
-Configured learning/relearning steps still take precedence while learning queues
-are enabled. Intervals at or above 12 hours use normal whole-day fuzz and
-answer-button ordering. Preview-only filtered answers do not apply Curve's
-predicted S90 to the card's stored memory state.
+scheduling uses the same rule as FSRS-7. When **Allow same day review for
+(re)learning steps** is enabled, generated intervals under 12 hours can use
+the learning queues. With queue skipping enabled, generated intervals under
+one day use timed reviews. Day-based intervals use normal whole-day fuzz and
+answer-button ordering.
+Preview-only filtered answers do not apply Curve's predicted S90 to the card's
+stored memory state.
 
-**Allow same day review for (re)learning steps** defaults to on; explicitly saved
-off choices are preserved. **Skip learning/relearning queues with FSRS/RWKV**
-defaults to off. Leave queue skipping off to use manual learning/relearning
-delays. Turning it on bypasses the delays without deleting the saved step lists;
-cards already graduated to Review do not automatically return to learning when
-it is turned off again.
+**Allow same day review for (re)learning steps** defaults to on. **Skip
+learning and relearning queues with FSRS/RWKV** defaults to off. Enabling it
+schedules preset steps and short model intervals in Review. A configured
+`10m` step makes the card due in ten minutes, even across rollover. The card
+continues through its preset steps and uses Review ordering and limits.
+Older clients can use the saved whole-day due date.
 
 ## Dynamic Desired Retention add-on on Kuma
 
@@ -1182,8 +1181,9 @@ target retention; cards above that threshold are not admitted through either the
 RWKV ordering path or the normal due fallback until a later prediction puts them
 back below target. Turning off **Allow same day review for (re)learning steps**
 withholds scored review cards already answered during the current scheduler day
-until the next day. This applies with or without FSRS and even when **Skip
-learning/relearning queues with FSRS/RWKV** is enabled. Queue selection, deck
+until the next day with or without FSRS. A timed preset step in Review remains
+eligible when its delay expires. Timed reviews use the scheduled due time
+and the Instant spacing rules as eligibility conditions. Queue selection, deck
 counts, daily minimums, and `is:rwkv:due` searches use this same rule; the legacy
 `rwkv_review_allow_same_day_review` value is ignored.
 When the shared same-day switch permits RWKV re-review,
@@ -1212,7 +1212,7 @@ restored by Undo, remains answerable.
 
 Answering Again on a card already answered during the current scheduler day
 does not increase its lapse count or trigger leech tagging or suspension.
-This applies regardless of queue skipping or scheduler, including rescheduling
+This applies across schedulers and queue settings, including rescheduling
 filtered decks and **Grade Now**. A review card's first answer of a scheduler day
 still adds a lapse when answered Again; subsequent answers that day do not, even
 if the first answer was successful. Learning and relearning answers continue to
@@ -1338,7 +1338,8 @@ automatically bounds the candidate window.
 This accelerates frequent review-time refreshes while preserving the full
 installed score map for cards outside the refreshed window. It is approximate:
 cards outside the refreshed window keep their previous RWKV score until a later
-candidate refresh or full queue rebuild scores them again.
+candidate refresh or full queue rebuild scores them again. If the scoring
+backend is busy, a synchronous refresh preserves the installed scores and targets.
 
 Deck tree review counts use the same eligibility rules when a current-day RWKV
 queue score map is installed. Scored normal-deck review cards above target
@@ -1350,13 +1351,16 @@ not re-filtered by RWKV eligibility. Before a RWKV queue score map has been
 prepared, deck tree counts continue to show the normal FSRS due counts. The
 selected-deck overview prepares and installs the current deck's RWKV queue score
 map before rendering its counts when resident or locally cached state is
-available. An ordinary overview count query never starts a full historical
+available. While the scoring backend is busy, the overview displays an ellipsis
+in the review count and retries while the overview is open. An ordinary
+overview count query never starts a full historical
 replay. If the state is cold or profile startup is still restoring it, counts
 remain responsive, recovery is scheduled separately, and the pending review
 count is shown as an ellipsis when recovery was already requested. The overview
 refreshes after recovery finishes. The deck browser renders its initial tree
-without waiting for model inference, then scores disjoint RWKV-enabled deck
-scopes one at a time. Model scoring runs without collection access, and
+without waiting for model inference. Once any reviewer queue refresh completes,
+the deck browser scores disjoint RWKV-enabled deck scopes one at a time. Model
+scoring runs without collection access, and
 each completed scope supplies transient count-only caches for its deck rows so
 the visible counts can be updated incrementally. Predictions are reused for
 each descendant, but every deck row applies its own study-scope repeat rules
@@ -1528,7 +1532,25 @@ frozen model), Card Info also shows
 **RWKV : Answer Time by Button**, the predicted median answer time if the next
 answer is Again, Hard, Good or Easy, and **RWKV : Expected Answer Time**, the
 median over the four answers weighted by the answer-button probabilities, with
-the chance of a Good answer under 3.9 seconds. The head reads the frozen small
+the chance of answering under 3.9 seconds if the button is Good. **RWKV : Time
+Under (if Good)** also shows that conditional chance at 2, 4, 6, 8, 10, 15, 20
+and 30 seconds. Card Info's **RWKV Recall Within Answer Time** graph shows the
+predicted chance that the next answer is recalled and takes less than each time
+limit (Again counts as forgotten; Hard, Good and Easy count as recalled).
+The Hard-or-better line is identical to Success; Good or better includes Good
+and Easy, while Easy includes only Easy. Each line is a joint probability of
+the indicated outcome and answering within the time limit. These lines rise
+toward their overall outcome probabilities; a low Easy line can mean Easy is
+unlikely, rather than that it takes longer. The graph is
+not an estimate of the effect of answering faster. It starts at zero and the
+lines can only rise as the time limit grows.
+The head supplies 16 time bins per grade; thresholds inside a bin use linear
+interpolation in log time, matching the median's within-bin assumption. The
+graph combines those per-grade time probabilities with the active RWKV button
+probabilities shown in Card Info, so in paired mode its grade weights come from
+the Instant model. It appears only when both the answer-time prediction and
+button probabilities are available.
+The head reads the frozen small
 model at the query (the residual after the input encoder and after each of the
 four layer rounds, layer-normalised, and the Instant head's hidden layer) and 26
 causal features of the canonical RWKV history: the card's last three recorded
