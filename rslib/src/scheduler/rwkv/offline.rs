@@ -2354,6 +2354,10 @@ impl Collection {
 mod refresh_tests;
 
 #[cfg(test)]
+#[path = "offline_scheduling_tests.rs"]
+mod scheduling_tests;
+
+#[cfg(test)]
 mod test {
     use anki_proto::scheduler::card_answer::Rating;
     use anki_proto::scheduler::CardAnswer;
