@@ -49,6 +49,9 @@ use crate::timestamp::TimestampMillis;
 use crate::timestamp::TimestampSecs;
 use crate::types::Usn;
 
+// Change the table name whenever a repair can find cards an older scan missed.
+const FOREIGN_CARD_SCAN_TABLE: &str = "foreign_card_scan_v2";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CardFixStats {
     pub new_cards_fixed: usize,
@@ -200,7 +203,7 @@ impl super::SqliteStorage {
         let exists: bool = self.db.query_row(
             &format!(
                 "select exists(select 1 from {RETRIEVABILITY_CACHE_DB_SCHEMA}.sqlite_master \
-                 where type = 'table' and name = 'foreign_card_scan')"
+                 where type = 'table' and name = '{FOREIGN_CARD_SCAN_TABLE}')"
             ),
             [],
             |row| row.get(0),
@@ -212,7 +215,7 @@ impl super::SqliteStorage {
             .query_row(
                 &format!(
                     "select collection_change from \
-                     {RETRIEVABILITY_CACHE_DB_SCHEMA}.foreign_card_scan where id = 0"
+                     {RETRIEVABILITY_CACHE_DB_SCHEMA}.{FOREIGN_CARD_SCAN_TABLE} where id = 0"
                 ),
                 [],
                 |row| row.get(0),
@@ -226,14 +229,14 @@ impl super::SqliteStorage {
         collection_change: TimestampMillis,
     ) -> Result<()> {
         self.db.execute_batch(&format!(
-            "create table if not exists {RETRIEVABILITY_CACHE_DB_SCHEMA}.foreign_card_scan (
+            "create table if not exists {RETRIEVABILITY_CACHE_DB_SCHEMA}.{FOREIGN_CARD_SCAN_TABLE} (
                 id integer primary key check (id = 0),
                 collection_change integer not null
             )"
         ))?;
         self.db.execute(
             &format!(
-                "insert or replace into {RETRIEVABILITY_CACHE_DB_SCHEMA}.foreign_card_scan \
+                "insert or replace into {RETRIEVABILITY_CACHE_DB_SCHEMA}.{FOREIGN_CARD_SCAN_TABLE} \
                  (id, collection_change) values (0, ?)"
             ),
             [collection_change],

@@ -2106,6 +2106,13 @@ mod tests {
         col.timing_today()?;
 
         make_foreign(&col)?;
+        let changed = col.storage.get_collection_timestamps()?.collection_change;
+        let schema = "retrievability_cache";
+        col.storage.db.execute_batch(&format!(
+            "create table {schema}.foreign_card_scan (id integer primary key, collection_change integer);
+             insert into {schema}.foreign_card_scan values (0, {})",
+            changed.0
+        ))?;
         assert_eq!(col.repair_foreign_fsrs_memory_states_on_open()?, 1);
         // written without a new change time: not scanned
         make_foreign(&col)?;
