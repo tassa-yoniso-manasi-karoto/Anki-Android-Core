@@ -451,7 +451,7 @@ impl Collection {
                 .dynamic_desired_retentions
                 .unwrap_or([ctx.desired_retention.unwrap_or(0.9); 4]);
             self.rwkv_offline_curve(
-                ctx.card.id,
+                &ctx.card,
                 &current,
                 targets,
                 ctx.config.inner.rwkv_review_enforce_grade_order,
