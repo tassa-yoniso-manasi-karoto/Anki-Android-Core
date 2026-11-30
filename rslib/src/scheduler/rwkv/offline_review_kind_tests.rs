@@ -197,6 +197,33 @@ fn preview_answer_is_excluded_from_model_history() -> Result<()> {
 }
 
 #[test]
+fn curve_scores_suspended_card_offered_in_learnable_pool() -> Result<()> {
+    let (mut col, _dir) = open_fs_test_collection("rwkv-suspended-curve");
+    let id = CardAdder::new().add(&mut col)[0].id;
+    col.set_due_date(&[id], "0", None)?;
+    col.bury_or_suspend_cards(
+        &[id],
+        anki_proto::scheduler::bury_or_suspend_cards_request::Mode::Suspend,
+    )?;
+    col.set_config_bool(BoolKey::Fsrs, true, false)?;
+    col.update_default_deck_config(|config| {
+        config.rwkv_review_enabled = true;
+        config.include_suspended_cards_in_learnable_pool = true;
+    });
+    enable_rwkv_with_model(
+        &mut col,
+        "../qt/aqt/rwkv_inference/RWKV_trained_on_5000_10000.bin",
+    )?;
+    col.get_scheduling_states(id)?;
+    assert!(col.rwkv_offline_curve_s90(id, 2).is_some());
+    assert_eq!(
+        col.storage.get_card(id)?.unwrap().queue,
+        CardQueue::Suspended
+    );
+    Ok(())
+}
+
+#[test]
 fn curve_scores_filtered_new_card_with_filtered_context() -> Result<()> {
     let (mut col, _dir) = open_fs_test_collection("rwkv-filtered-curve");
     let card = CardAdder::new().add(&mut col)[0].id;
@@ -237,8 +264,9 @@ fn curve_scores_filtered_new_card_with_filtered_context() -> Result<()> {
         expected, wrong,
         "the actual study context must affect the model"
     );
+    let curve_card = col.storage.get_card(card)?.unwrap();
     let actual = col
-        .rwkv_offline_curve(card, &state, [0.9; 4], true, &timing)
+        .rwkv_offline_curve(&curve_card, &state, [0.9; 4], true, &timing)
         .unwrap();
     assert_eq!(actual, expected);
     Ok(())
@@ -284,8 +312,9 @@ fn curve_uses_the_scheduler_elapsed_time_for_a_learning_step() -> Result<()> {
     let (expected, _) = runtime.inference.curve_from_warm_up(expected_input)?;
     let (wrong, _) = runtime.inference.curve_from_warm_up(wrong_input)?;
     assert_ne!(expected, wrong);
+    let curve_card = col.storage.get_card(card)?.unwrap();
     let actual = col
-        .rwkv_offline_curve(card, &state, [0.9; 4], true, &timing)
+        .rwkv_offline_curve(&curve_card, &state, [0.9; 4], true, &timing)
         .unwrap();
     assert_eq!(actual, expected);
     Ok(())

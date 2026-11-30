@@ -1479,7 +1479,7 @@ impl Collection {
     /// apply, while the model state isn't ready or the card can't be scored.
     pub(crate) fn rwkv_offline_curve(
         &mut self,
-        card_id: CardId,
+        card: &Card,
         current_state: &CardState,
         targets: [f32; 4],
         enforce_grade_order: bool,
@@ -1488,15 +1488,24 @@ impl Collection {
         if !self.rwkv_offline_enabled() {
             return None;
         }
+        let card_id = card.id;
         let mut curve = None;
         self.with_rwkv_offline_runtime("curve", |col, runtime| {
             col.rwkv_offline_sync_history(runtime)?;
+            let decks = col.storage.get_decks_map()?;
+            let configs = col.storage.get_deck_config_map()?;
             let Some(row) = col
-                .rwkv_review_input_rows_for_cards(RwkvReviewInputRowsForCardsRequest {
-                    card_ids: vec![card_id.0],
-                    include_new_cards: true,
-                    ..Default::default()
-                })?
+                .rwkv_review_input_rows_from_cards(
+                    vec![card.clone()],
+                    *timing,
+                    &decks,
+                    &configs,
+                    RwkvReviewInputRowOptions {
+                        include_suspended_review: false,
+                        include_disabled_decks: false,
+                        include_comparison_data: false,
+                    },
+                )?
                 .rows
                 .pop()
             else {
@@ -1507,9 +1516,7 @@ impl Collection {
                 // The batch row describes the underlying card, but Curve's
                 // hypothetical answers use the actual filtered study state.
                 input.card_type = Some(4);
-                let Some(mut card) = col.storage.get_card(card_id)? else {
-                    return Ok(());
-                };
+                let mut card = card.clone();
                 col.populate_rwkv_last_review_times(std::slice::from_mut(&mut card))?;
                 input.current_elapsed_days = card
                     .last_review_time
