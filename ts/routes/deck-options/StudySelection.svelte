@@ -6,6 +6,7 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
     import {
         DeckConfig_Config_NewCardGatherPriority as Gather,
         DeckConfig_Config_SuspendedCardOrder as Group,
+        DeckConfig_Config_ReviewMix as ReviewMix,
     } from "@generated/anki/deck_config_pb";
     import * as tr from "@generated/ftl";
     import Choice from "$lib/components/EnumSelector.svelte";
@@ -16,6 +17,7 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
         suspendedCardOrderChoices,
         disabledSortOrders,
     } from "./choices";
+    import ReviewsPerNewCard from "./ReviewsPerNewCard.svelte";
     import type { DeckOptionsState } from "./lib";
 
     export let state: DeckOptionsState;
@@ -133,3 +135,6 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
         />
     </span>
 </div>
+{#if $config.newMix === ReviewMix.MIX_WITH_REVIEWS}
+    <ReviewsPerNewCard {state} />
+{/if}
