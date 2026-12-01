@@ -7,6 +7,8 @@ mod entry;
 mod learning;
 mod main;
 mod rwkv;
+#[path = "../showing/queue_access.rs"] // showing:
+pub(crate) mod showing_access; // showing:
 pub(crate) mod undo;
 
 use std::collections::HashMap;

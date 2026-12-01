@@ -21,6 +21,7 @@ pub(crate) fn write_python_interface(services: &[BackendService]) -> Result<()> 
     let mut out = Cursor::new(Vec::new());
     write_header(&mut out)?;
 
+    let services = Iterator::filter(services.iter(), |s| s.name != "BackendShowingService"); // showing:
     for service in services {
         if ["BackendAnkidroidService", "BackendFrontendService"].contains(&service.name.as_str()) {
             continue;

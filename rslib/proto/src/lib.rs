@@ -32,6 +32,7 @@ protobuf!(media, "media");
 protobuf!(notes, "notes");
 protobuf!(notetypes, "notetypes");
 protobuf!(scheduler, "scheduler");
+protobuf!(showing, "showing"); // showing:
 protobuf!(search, "search");
 protobuf!(stats, "stats");
 protobuf!(sync, "sync");

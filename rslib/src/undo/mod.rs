@@ -299,6 +299,8 @@ impl Collection {
                 })
                 .collect()
         };
+        let showing_reviews = // showing:
+            crate::scheduler::showing::undo::undone_reviews(mode == UndoMode::Undoing, &changes); // showing:
         self.state.undo.mode = mode;
         let res = self.transact(undone_op.clone(), |col| {
             for change in changes.into_iter().rev() {
@@ -317,6 +319,8 @@ impl Collection {
                 self.state.rwkv_synthetic_filtered_answers.remove(&card_id);
             }
         }
+        let showing_voided = self.showing_after_undo(showing_reviews, res.is_ok()); // showing:
+        self.state.undo.redo_steps.retain(|_| !showing_voided); // showing:
         res
     }
 }

@@ -1,0 +1,200 @@
+// Copyright: Anki Software, LLC and contributors
+// License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
+
+syntax = "proto3";
+
+option java_multiple_files = true;
+
+package anki.showing;
+
+import "anki/generic.proto";
+import "anki/collection.proto";
+import "anki/scheduler.proto";
+
+// The core issues one numbered showing of a card at a time. Number 0 means
+// unnumbered: the card Kuma's own fetch gives. Refusals are InvalidInput
+// errors whose message starts with "showing: "; the app answers any of them by
+// reading CurrentShowing again. Their codes:
+// - stale_number: not the open showing's number (or no store);
+// - already_graded: that showing was answered already;
+// - pending_survey: a showing waits for its survey;
+// - wrong_card, other_deck: the answer's card, or the current deck, is not
+//   the showing's;
+// - not_helped: PassHelped on a showing that is not helped;
+// - not_answered: FinishSurvey on a showing with no answer;
+// - deleted, out_of_tree, buried, suspended, card_changed: the card fails its
+//   checks at a grade or a helped pass, and the showing ends;
+// - no_path, in_memory, bad_path: OpenShowingStore;
+// - no_store, backup_onto_store: BackupStore.
+service ShowingService {
+  // Opens the store at this path (showings.sqlite beside the collection) for
+  // the open collection. Called when the collection opens; an error is logged
+  // and the collection opens anyway.
+  rpc OpenShowingStore(generic.String) returns (generic.Empty);
+  // The open showing, the answered one waiting for its survey, RWKV not
+  // ready, or nothing left (with the counts).
+  rpc CurrentShowing(generic.Empty) returns (CurrentShowingResponse);
+  // Kuma's own answer, for the showing's card. Returns the review's id.
+  rpc GradeShowing(GradeShowingRequest) returns (collection.OpChangesWithId);
+  // A helped showing that was passed: recorded, the collection untouched.
+  rpc PassHelped(PassHelpedRequest) returns (ShowingAck);
+  // The survey of a waiting showing is over, with its events.
+  rpc FinishSurvey(FinishSurveyRequest) returns (FinishSurveyResponse);
+  // A showing that gets no answer.
+  rpc EndShowing(EndShowingRequest) returns (ShowingAck);
+  // The counts. Marks nothing as shown.
+  rpc StudyCounts(generic.Empty) returns (scheduler.QueuedCards);
+  // The next cards of a deck. Marks nothing as shown.
+  rpc PreviewCards(PreviewCardsRequest) returns (scheduler.QueuedCards);
+  // For the deck list: a pending survey, the deck's readiness, the store's
+  // health. Builds no queue.
+  rpc ShowingStatus(ShowingStatusRequest) returns (ShowingStatusResponse);
+  // Copies the store to this path, rows still in its WAL included.
+  rpc BackupStore(generic.String) returns (generic.Empty);
+}
+
+// Implicitly includes any of the above methods that are not listed in the
+// backend service.
+service BackendShowingService {}
+
+message Showing {
+  uint64 number = 1;
+  scheduler.QueuedCards queued = 2;
+  // The voided showing this one replaces after an Undo, or 0.
+  uint64 replaces = 3;
+  bool helped = 4;
+  bool outside_pool = 5;
+  bool unscored = 6;
+  int64 issued_at_millis = 7;
+  string fallback_reason = 8;
+}
+
+// An answered showing whose survey is pending.
+message Waiting {
+  uint64 number = 1;
+  int64 card_id = 2;
+  int64 note_id = 3;
+  // 0 for a helped pass.
+  int64 review_id = 4;
+  scheduler.CardAnswer.Rating button = 5;
+  int64 answered_at_millis = 6;
+  uint32 milliseconds_taken = 7;
+  bool helped = 8;
+  string survey_plan = 9;
+  int64 root_deck_id = 10;
+}
+
+message NotReady {
+  enum Reason {
+    REPLAYING = 0;
+    NO_MODEL = 1;
+  }
+  Reason reason = 1;
+  uint64 replay_done = 2;
+  uint64 replay_total = 3;
+  uint32 waited_secs = 4;
+}
+
+message CurrentShowingResponse {
+  oneof value {
+    Showing showing = 1;
+    Waiting waiting = 2;
+    NotReady not_ready = 3;
+    scheduler.QueuedCards done = 4;
+  }
+}
+
+message GradeShowingRequest {
+  uint64 number = 1;
+  scheduler.CardAnswer answer = 2;
+  string survey_plan = 3;
+}
+
+message PassHelpedRequest {
+  uint64 number = 1;
+  scheduler.CardAnswer.Rating button = 2;
+  uint32 milliseconds_taken = 3;
+  int64 answered_at_millis = 4;
+  string survey_plan = 5;
+}
+
+message SurveyEvent {
+  string id = 1;
+  string producer = 2;
+  string kind = 3;
+  int64 at_millis = 4;
+  string body_json = 5;
+}
+
+message FinishSurveyRequest {
+  uint64 number = 1;
+  repeated SurveyEvent events = 2;
+  bool abandoned = 3;
+  // Instructions (phase 4).
+  reserved 4;
+}
+
+enum ShowingState {
+  NOT_FOUND = 0;
+  OPEN = 1;
+  WAITING = 2;
+  FINISHED = 3;
+  ENDED = 4;
+  VOIDED = 5;
+  LOST = 6;
+}
+
+message FinishSurveyResponse {
+  ShowingState state = 1;
+  int64 finished_at_millis = 2;
+  // Event ids already stored with another body.
+  repeated string clashes = 3;
+}
+
+enum EndReason {
+  LEFT = 0;
+  SUSPENDED = 1;
+  BURIED = 2;
+  DELETED = 3;
+  RESCHEDULED = 4;
+  OTHER = 5;
+}
+
+message EndShowingRequest {
+  uint64 number = 1;
+  EndReason reason = 2;
+  string note = 3;
+}
+
+message ShowingAck {
+  ShowingState state = 1;
+}
+
+message PreviewCardsRequest {
+  // 0: the current deck.
+  int64 deck_id = 1;
+  uint32 limit = 2;
+  bool skip_scheduling_states = 3;
+}
+
+message ShowingStatusRequest {
+  // 0: the current deck.
+  int64 deck_id = 1;
+}
+
+enum Readiness {
+  UNKNOWN = 0;
+  NOT_INSTANT = 1;
+  SCORED = 2;
+  NOT_READY = 3;
+  GAVE_UP = 4;
+}
+
+message ShowingStatusResponse {
+  bool store_ok = 1;
+  optional Waiting waiting = 2;
+  uint64 open_number = 3;
+  int64 open_root_deck_id = 4;
+  Readiness readiness = 5;
+  NotReady not_ready = 6;
+}

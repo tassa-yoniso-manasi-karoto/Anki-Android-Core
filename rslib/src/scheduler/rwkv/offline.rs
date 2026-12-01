@@ -65,6 +65,8 @@ use crate::storage::RWKV_HISTORY_RESET_AFTER_SQL;
 #[cfg(test)]
 #[path = "offline_review_kind_tests.rs"]
 mod review_kind_tests;
+#[path = "../showing/readiness.rs"] // showing:
+mod showing_readiness; // showing:
 #[path = "offline_workload.rs"]
 mod workload;
 
@@ -1251,6 +1253,7 @@ impl Collection {
             // card answered since then would keep its old, low score.
             let _ = self.set_rwkv_review_queue_score_entries(deck_id, HashMap::new());
         }
+        self.showing_note_prepare(deck_id, scored); // showing:
     }
 
     /// Called after `card_id` was answered (`mod_before` is the collection's

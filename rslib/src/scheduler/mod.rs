@@ -17,6 +17,7 @@ pub(crate) mod queue;
 mod reviews;
 pub(crate) mod rwkv;
 mod service;
+pub(crate) mod showing; // showing:
 pub mod states;
 pub mod timespan;
 pub mod timing;
