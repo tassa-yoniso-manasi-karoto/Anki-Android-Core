@@ -87,6 +87,20 @@ impl crate::services::ShowingService for Collection {
     ) -> Result<()> {
         self.showing_mark_survey_events_sealed(input)
     }
+
+    fn record_survey_events(
+        &mut self,
+        input: pb::RecordSurveyEventsRequest,
+    ) -> Result<pb::RecordSurveyEventsResponse> {
+        self.showing_record_survey_events(input)
+    }
+
+    fn read_survey_events(
+        &mut self,
+        input: pb::ReadSurveyEventsRequest,
+    ) -> Result<pb::SurveyEventPage> {
+        self.showing_read_survey_events(input)
+    }
 }
 
 impl Collection {

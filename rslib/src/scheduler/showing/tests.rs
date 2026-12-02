@@ -4309,12 +4309,14 @@ fn page_event(id: &str, kind: &str, at: i64, body: &str) -> pb::SurveyEvent {
     }
 }
 
-/// The events stored, in seq order, as "seq/id/showing/at/body".
+/// The events stored, in seq order, as "seq/id/showing/at/body"; a loose
+/// event's showing is empty.
 fn stored_events(store: &Store) -> Vec<String> {
     let conn = lock(&store.conn);
     let mut stmt = conn
         .prepare(
-            "SELECT seq || '/' || id || '/' || showing || '/' || at_ms || '/' || body
+            "SELECT seq || '/' || id || '/' || coalesce(showing, '') || '/' || at_ms || '/'
+               || body
              FROM event ORDER BY seq",
         )
         .unwrap();
@@ -4775,5 +4777,417 @@ fn the_event_calls_move_no_showing() -> Result<()> {
     assert_eq!((col.undo_status().last_step, col.can_undo().cloned()), undo);
     let again = expect_showing(current(&mut col)?);
     assert_eq!((again.number, served(&again)), (showing.number, outside));
+    Ok(())
+}
+
+// The app's own events and the survey's history: RecordSurveyEvents and
+// ReadSurveyEvents.
+
+fn record(
+    col: &mut Collection,
+    events: Vec<pb::SurveyEvent>,
+) -> Result<pb::RecordSurveyEventsResponse> {
+    ShowingService::record_survey_events(col, pb::RecordSurveyEventsRequest { events })
+}
+
+/// RecordSurveyEvents, which must store the events with no clash.
+fn record_events(col: &mut Collection, events: Vec<pb::SurveyEvent>) {
+    let response = record(col, events).unwrap();
+    assert!(response.stored);
+    assert!(response.clashes.is_empty(), "{:?}", response.clashes);
+}
+
+fn read(col: &mut Collection, query: pb::ReadSurveyEventsRequest) -> Result<pb::SurveyEventPage> {
+    ShowingService::read_survey_events(col, query)
+}
+
+/// The seqs of a page read with `query`, in the page's order.
+fn read_seqs(col: &mut Collection, query: pb::ReadSurveyEventsRequest) -> Vec<i64> {
+    let page = read(col, query).unwrap();
+    page.events.iter().map(|stored| stored.seq).collect()
+}
+
+/// An event the app makes about no showing, at `at`.
+fn app_event(id: &str, kind: &str, at: i64, body: &str) -> pb::SurveyEvent {
+    pb::SurveyEvent {
+        producer: "app".to_string(),
+        ..page_event(id, kind, at, body)
+    }
+}
+
+/// Seq, showing and id, as `page_events` gives them.
+fn event_list(events: &[(i64, u64, &str)]) -> Vec<(i64, u64, String)> {
+    events
+        .iter()
+        .map(|&(seq, showing, id)| (seq, showing, id.to_string()))
+        .collect()
+}
+
+/// RecordSurveyEvents stores the events loose, with no showing. The same
+/// events again change nothing. An id stored already with another content
+/// keeps the first, and is a clash, journaled with no showing; so is an id
+/// stored on a showing.
+#[test]
+fn recorded_events_are_loose_and_a_clash_keeps_the_first() -> Result<()> {
+    let (mut col, _dir) = open_with_store("record");
+    let store = col.showing_store().unwrap();
+    let number = insert_showing(&store, 1, "finished") as u64;
+    append_events(&mut col, number, vec![page_event("q1", "q", 5, "{}")]);
+    let events = vec![
+        app_event("sitting-100", "session", 10, r#"{"r":1}"#),
+        app_event("day-200", "day", 20, r#"{"r":2}"#),
+    ];
+    let response = record(&mut col, events.clone())?;
+    assert_eq!((response.stored, response.clashes.len()), (true, 0));
+    assert_eq!(record(&mut col, events)?, response);
+    let mut stored = vec![
+        format!("1/q1/{number}/5/{{}}"),
+        r#"2/sitting-100//10/{"r":1}"#.to_string(),
+        r#"3/day-200//20/{"r":2}"#.to_string(),
+    ];
+    assert_eq!(stored_events(&store), stored);
+    assert!(journal(&store).is_empty(), "{:?}", journal(&store));
+
+    let events = vec![
+        app_event("day-200", "day", 20, r#"{"r":3}"#),
+        page_event("q1", "q", 5, "{}"),
+        app_event("rev-day-200-a", "revision", 30, "{}"),
+    ];
+    let response = record(&mut col, events)?;
+    assert!(response.stored);
+    assert_eq!(response.clashes, ["day-200", "q1"]);
+    stored.push("4/rev-day-200-a//30/{}".to_string());
+    assert_eq!(stored_events(&store), stored);
+    let clash = |id: &str| {
+        (
+            "error".to_string(),
+            "event_clash".to_string(),
+            None,
+            None,
+            id.to_string(),
+        )
+    };
+    assert_eq!(journal(&store), vec![clash("day-200"), clash("q1")]);
+    Ok(())
+}
+
+/// With no store: RecordSurveyEvents stores nothing and says so, and
+/// ReadSurveyEvents gives an empty page.
+#[test]
+fn without_a_store_nothing_is_recorded_or_read() -> Result<()> {
+    let mut col = Collection::new();
+    let response = record(&mut col, vec![app_event("day-1", "day", 10, "{}")])?;
+    assert_eq!(response, pb::RecordSurveyEventsResponse::default());
+    let page = read(&mut col, pb::ReadSurveyEventsRequest::default())?;
+    assert_eq!(page, pb::SurveyEventPage::default());
+    Ok(())
+}
+
+/// Recorded events are sealed as the page's are: UnsealedSurveyEvents gives
+/// them in the order they were stored, with showing 0, and names no showing
+/// for them.
+#[test]
+fn recorded_events_are_unsealed_with_showing_0() -> Result<()> {
+    let (mut col, _dir) = open_with_store("record-unsealed");
+    let store = col.showing_store().unwrap();
+    let number = insert_showing(&store, 1, "finished") as u64;
+    record_events(&mut col, vec![app_event("sitting-1", "session", 10, "{}")]);
+    append_events(&mut col, number, vec![page_event("q", "q", 20, "{}")]);
+    record_events(&mut col, vec![app_event("day-1", "day", 30, "{}")]);
+
+    let page = unsealed(&mut col, 0)?;
+    assert_eq!(
+        page_events(&page),
+        event_list(&[(1, 0, "sitting-1"), (2, number, "q"), (3, 0, "day-1")])
+    );
+    let numbers: Vec<u64> = page.showings.iter().map(|row| row.number).collect();
+    assert_eq!((numbers, page.last_seq), (vec![number], 3));
+    mark_sealed(&mut col, 3)?;
+    assert!(unsealed(&mut col, 0)?.events.is_empty());
+    Ok(())
+}
+
+/// ReadSurveyEvents: each filter, and all of them joined; the time's upper
+/// bound is exclusive; the largest seqs first; a limit; the showings named,
+/// once each, in number order. With no filter, the page is the unsealed one.
+#[test]
+fn read_events_match_every_filter() -> Result<()> {
+    let (mut col, _dir) = open_with_store("read-filters");
+    let store = col.showing_store().unwrap();
+    let first = insert_showing(&store, 1, "finished") as u64;
+    let second = insert_showing(&store, 2, "waiting") as u64;
+    append_events(
+        &mut col,
+        first,
+        vec![
+            page_event("1q", "q", 100, "{}"),
+            page_event("1a", "a", 200, "{}"),
+        ],
+    );
+    record_events(&mut col, vec![app_event("sitting", "session", 200, "{}")]);
+    append_events(
+        &mut col,
+        second,
+        vec![
+            page_event("2q", "q", 300, "{}"),
+            page_event("2a", "a", 400, "{}"),
+        ],
+    );
+    record_events(&mut col, vec![app_event("day", "day", 500, "{}")]);
+    let all = pb::ReadSurveyEventsRequest::default;
+
+    let page = read(&mut col, all())?;
+    assert_eq!(page, unsealed(&mut col, 0)?);
+    assert_eq!(page.last_seq, 6);
+    let numbers: Vec<u64> = page.showings.iter().map(|row| row.number).collect();
+    assert_eq!(numbers, [first, second]);
+
+    let cases: Vec<(pb::ReadSurveyEventsRequest, Vec<i64>)> = vec![
+        (all(), vec![1, 2, 3, 4, 5, 6]),
+        (
+            pb::ReadSurveyEventsRequest {
+                after_seq: 4,
+                ..all()
+            },
+            vec![5, 6],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                from_millis: 200,
+                ..all()
+            },
+            vec![2, 3, 4, 5, 6],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                to_millis: 400,
+                ..all()
+            },
+            vec![1, 2, 3, 4],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                from_millis: 200,
+                to_millis: 400,
+                ..all()
+            },
+            vec![2, 3, 4],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                kinds: vec!["a".to_string()],
+                ..all()
+            },
+            vec![2, 5],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                kinds: vec!["session".to_string(), "day".to_string()],
+                ..all()
+            },
+            vec![3, 6],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                showing: first,
+                ..all()
+            },
+            vec![1, 2],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                showing: 99,
+                ..all()
+            },
+            vec![],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                after_seq: 1,
+                from_millis: 200,
+                to_millis: 400,
+                kinds: vec!["a".to_string(), "q".to_string()],
+                showing: second,
+                ..all()
+            },
+            vec![4],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                newest_first: true,
+                ..all()
+            },
+            vec![6, 5, 4, 3, 2, 1],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                after_seq: 4,
+                newest_first: true,
+                ..all()
+            },
+            vec![6, 5],
+        ),
+        (
+            pb::ReadSurveyEventsRequest { limit: 2, ..all() },
+            vec![1, 2],
+        ),
+        (
+            pb::ReadSurveyEventsRequest {
+                limit: 2,
+                newest_first: true,
+                ..all()
+            },
+            vec![6, 5],
+        ),
+    ];
+    for (query, seqs) in cases {
+        assert_eq!(read_seqs(&mut col, query.clone()), seqs, "{query:?}");
+    }
+
+    // The largest seq first: last_seq is still the page's largest, and the
+    // showings stay in number order.
+    let page = read(
+        &mut col,
+        pb::ReadSurveyEventsRequest {
+            newest_first: true,
+            limit: 3,
+            ..all()
+        },
+    )?;
+    assert_eq!(
+        page_events(&page),
+        event_list(&[(6, 0, "day"), (5, second, "2a"), (4, second, "2q")])
+    );
+    let numbers: Vec<u64> = page.showings.iter().map(|row| row.number).collect();
+    assert_eq!((numbers, page.last_seq), (vec![second], 6));
+    let loose = read(
+        &mut col,
+        pb::ReadSurveyEventsRequest {
+            kinds: vec!["day".to_string()],
+            ..all()
+        },
+    )?;
+    assert_eq!((loose.showings.len(), loose.last_seq), (0, 6));
+    Ok(())
+}
+
+/// A page read holds at most 900 events, also when the limit asked for is 0
+/// or more than 900; the rest come after its last_seq.
+#[test]
+fn a_read_page_holds_at_most_900_events() -> Result<()> {
+    let (mut col, _dir) = open_with_store("read-limit");
+    let events = (1..=905)
+        .map(|seq| app_event(&format!("e{seq}"), "day", seq, "{}"))
+        .collect();
+    assert!(record(&mut col, events)?.clashes.is_empty());
+    for limit in [0, 900, 1000, u32::MAX] {
+        let page = read(
+            &mut col,
+            pb::ReadSurveyEventsRequest {
+                limit,
+                ..Default::default()
+            },
+        )?;
+        let seqs: Vec<i64> = page.events.iter().map(|stored| stored.seq).collect();
+        assert_eq!(
+            (seqs, page.last_seq),
+            ((1..=900).collect::<Vec<_>>(), 900),
+            "{limit}"
+        );
+    }
+    let rest = pb::ReadSurveyEventsRequest {
+        after_seq: 900,
+        ..Default::default()
+    };
+    assert_eq!(read_seqs(&mut col, rest), [901, 902, 903, 904, 905]);
+    Ok(())
+}
+
+/// ReadSurveyEvents gives sealed events as well, and a sheet's draft once,
+/// at its newest seq. Reading and recording move neither the sealed mark,
+/// the open showing, Kuma's pins, the collection nor Undo; the next
+/// CurrentShowing draws the same showing.
+#[test]
+fn reading_and_recording_move_nothing() -> Result<()> {
+    let (mut col, _dir) = open_with_store("read-moves-nothing");
+    new_cards(&mut col, 3);
+    let store = col.showing_store().unwrap();
+    let finished = insert_showing(&store, 99, "finished") as u64;
+    append_events(
+        &mut col,
+        finished,
+        vec![
+            page_event("late", "overlay", 20, "{}"),
+            page_event("s1-draft", "draft", 21, "v1"),
+        ],
+    );
+    mark_sealed(&mut col, 2)?;
+    // An open showing whose card is not Kuma's next.
+    let outside = CardAdder::new().due_dates(["7"]).add(&mut col)[0].id;
+    pick_next(&mut col, outside, false);
+    let showing = expect_showing(current(&mut col)?);
+    let row = store.row(showing.number)?.unwrap();
+    let changed = col.storage.get_collection_timestamps()?.collection_change;
+    let undo = (col.undo_status().last_step, col.can_undo().cloned());
+
+    assert!(record(&mut col, vec![app_event("day-1", "day", 30, "{}")])?.stored);
+    append_events(
+        &mut col,
+        finished,
+        vec![page_event("s1-draft", "draft", 40, "v2")],
+    );
+    let page = read(&mut col, pb::ReadSurveyEventsRequest::default())?;
+    assert_eq!(
+        page_events(&page),
+        event_list(&[
+            (1, finished, "late"),
+            (3, 0, "day-1"),
+            (4, finished, "s1-draft")
+        ])
+    );
+    assert_eq!(page.events[2].event.as_ref().unwrap().body_json, "v2");
+    assert_eq!(meta(&lock(&store.conn), "sealed_through"), "2");
+    assert_eq!(
+        page_events(&unsealed(&mut col, 0)?),
+        event_list(&[(3, 0, "day-1"), (4, finished, "s1-draft")])
+    );
+
+    assert_eq!(pins(&col), (Some(outside), Some(outside)));
+    assert_eq!(store.row(showing.number)?.unwrap(), row);
+    assert_eq!(current_rows(&store), 1);
+    assert_eq!(
+        col.storage.get_collection_timestamps()?.collection_change,
+        changed
+    );
+    assert_eq!((col.undo_status().last_step, col.can_undo().cloned()), undo);
+    let again = expect_showing(current(&mut col)?);
+    assert_eq!((again.number, served(&again)), (showing.number, outside));
+    Ok(())
+}
+
+/// The events' time index is made at open, outside the schema steps:
+/// user_version stays 1, and a store that lacks it gets it at its next open.
+#[test]
+fn the_event_time_index_is_made_at_open() -> Result<()> {
+    let (mut col, dir) = open_with_store("event-index");
+    let indexed = |store: &Store| -> i64 {
+        lock(&store.conn)
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'event_at' AND tbl_name = 'event'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let store = col.showing_store().unwrap();
+    assert_eq!((indexed(&store), user_version(&lock(&store.conn))), (1, 1));
+    lock(&store.conn).execute_batch("DROP INDEX event_at")?;
+    assert_eq!(indexed(&store), 0);
+    drop(store);
+
+    let mut col = restart(col, &dir);
+    let store = col.showing_store().unwrap();
+    assert_eq!((indexed(&store), user_version(&lock(&store.conn))), (1, 1));
     Ok(())
 }

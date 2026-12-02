@@ -32,8 +32,11 @@ use anki_io::new_tempfile_in_parent_of;
 use anki_io::FileIoError;
 use anki_io::FileOp;
 use anki_proto::scheduler::queued_cards::Queue;
+use anki_proto::showing::ReadSurveyEventsRequest;
 use anki_proto::showing::SurveyEvent;
 use rusqlite::params;
+use rusqlite::params_from_iter;
+use rusqlite::types::Value;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::OptionalExtension;
@@ -842,11 +845,11 @@ impl Store {
         match state {
             RowState::Open => return Ok(finish),
             RowState::Finished => {
-                finish.clashes = store_events(&tx, number, events, false)?;
+                finish.clashes = store_events(&tx, Some(number), events, false)?;
                 return Ok(finish);
             }
             RowState::Waiting => {
-                finish.clashes = store_events(&tx, number, events, true)?;
+                finish.clashes = store_events(&tx, Some(number), events, true)?;
                 let now = TimestampMillis::now();
                 tx.execute(
                     "UPDATE showing SET state = 'finished', finished_at = ?2, abandoned = ?3
@@ -857,7 +860,7 @@ impl Store {
                 finish.finished_at = Some(now);
             }
             RowState::Ended | RowState::Voided | RowState::Lost => {
-                finish.clashes = store_events(&tx, number, events, true)?;
+                finish.clashes = store_events(&tx, Some(number), events, true)?;
             }
         }
         tx.commit()?;
@@ -893,7 +896,7 @@ impl Store {
             if !replace_draft(&tx, number, event)? {
                 clashes.extend(store_events(
                     &tx,
-                    number,
+                    Some(number),
                     std::slice::from_ref(event),
                     true,
                 )?);
@@ -912,17 +915,33 @@ impl Store {
         // events and their showings are read from one state of the store.
         let tx = conn.transaction()?;
         let events = unsealed_events(&tx, limit)?;
-        let numbers: BTreeSet<u64> = events.iter().filter_map(|stored| stored.showing).collect();
-        let mut rows = Vec::with_capacity(numbers.len());
-        for number in numbers {
-            let row = tx
-                .prepare_cached(&format!(
-                    "SELECT {ROW_COLUMNS} FROM showing WHERE number = ?1"
-                ))?
-                .query_row([number as i64], row_to_showing)
-                .optional()?;
-            rows.extend(row);
-        }
+        let rows = named_showings(&tx, &events)?;
+        tx.commit()?;
+        Ok((events, rows))
+    }
+
+    /// RecordSurveyEvents, in one transaction: the events are stored loose,
+    /// with no showing, by `store_events`' rules. Returns the clashes.
+    pub(crate) fn record(&self, events: &[SurveyEvent]) -> Result<Vec<String>> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let clashes = store_events(&tx, None, events, true)?;
+        tx.commit()?;
+        Ok(clashes)
+    }
+
+    /// ReadSurveyEvents, in one read transaction: at most `query.limit`
+    /// events, sealed or not, that match all its filters, in seq order
+    /// (largest first when `newest_first`), and the showings they name, in
+    /// number order. Writes nothing.
+    pub(crate) fn read(
+        &self,
+        query: &ReadSurveyEventsRequest,
+    ) -> Result<(Vec<StoredEvent>, Vec<ShowingRow>)> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        let events = read_events(&tx, query)?;
+        let rows = named_showings(&tx, &events)?;
         tx.commit()?;
         Ok((events, rows))
     }
@@ -1260,16 +1279,17 @@ pub(crate) fn insert_journal(
     Ok(())
 }
 
-/// Stores the events of showing `number`, by id. An id already stored with
-/// the same content is skipped; with another content, the first is kept,
-/// and the id is a clash, journaled. With `write` false, only the clashes
-/// are found, and nothing is written.
+/// Stores the events of showing `number`, by id; None stores them loose,
+/// with no showing. An id already stored with the same content is skipped;
+/// with another content, the first is kept, and the id is a clash, journaled.
+/// With `write` false, only the clashes are found, and nothing is written.
 fn store_events(
     conn: &Connection,
-    number: u64,
+    number: Option<u64>,
     events: &[SurveyEvent],
     write: bool,
 ) -> rusqlite::Result<Vec<String>> {
+    let column = number.map(|number| number as i64);
     let mut clashes = Vec::new();
     for event in events {
         let stored: Option<(String, Option<i64>, String, i64, String)> = conn
@@ -1293,7 +1313,7 @@ fn store_events(
                 .execute(params![
                     event.id,
                     event.producer,
-                    number as i64,
+                    column,
                     event.kind,
                     event.at_millis,
                     event.body_json
@@ -1302,7 +1322,7 @@ fn store_events(
             None => {}
             Some((producer, showing, kind, at_ms, body))
                 if producer == event.producer
-                    && showing == Some(number as i64)
+                    && showing == column
                     && kind == event.kind
                     && at_ms == event.at_millis
                     && body == event.body_json => {}
@@ -1312,7 +1332,7 @@ fn store_events(
                         conn,
                         JournalKind::Error,
                         "event_clash",
-                        Some(number),
+                        number,
                         None,
                         &event.id,
                     )?;
@@ -1358,26 +1378,79 @@ fn replace_draft(conn: &Connection, number: u64, event: &SurveyEvent) -> rusqlit
 /// order.
 fn unsealed_events(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<StoredEvent>> {
     let sealed = meta_number::<i64>(conn, "sealed_through")?.unwrap_or(0);
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, id, producer, showing, kind, at_ms, body FROM event
-         WHERE seq > ?1 ORDER BY seq LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {EVENT_COLUMNS} FROM event WHERE seq > ?1 ORDER BY seq LIMIT ?2"
+    ))?;
     let events = stmt
-        .query_map(params![sealed, limit], |row| {
-            Ok(StoredEvent {
-                seq: row.get(0)?,
-                showing: row.get::<_, Option<i64>>(3)?.map(|number| number as u64),
-                event: SurveyEvent {
-                    id: row.get(1)?,
-                    producer: row.get(2)?,
-                    kind: row.get(4)?,
-                    at_millis: row.get(5)?,
-                    body_json: row.get(6)?,
-                },
-            })
-        })?
+        .query_map(params![sealed, limit], row_to_event)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(events)
+}
+
+/// The events that match every filter of `query`, at most its limit, in seq
+/// order, or the largest seq first.
+fn read_events(
+    conn: &Connection,
+    query: &ReadSurveyEventsRequest,
+) -> rusqlite::Result<Vec<StoredEvent>> {
+    let mut sql = format!("SELECT {EVENT_COLUMNS} FROM event WHERE seq > ?");
+    let mut values = vec![Value::Integer(query.after_seq)];
+    if query.from_millis != 0 {
+        sql += " AND at_ms >= ?";
+        values.push(Value::Integer(query.from_millis));
+    }
+    if query.to_millis != 0 {
+        sql += " AND at_ms < ?";
+        values.push(Value::Integer(query.to_millis));
+    }
+    if !query.kinds.is_empty() {
+        sql += &format!(" AND kind IN ({})", vec!["?"; query.kinds.len()].join(", "));
+        values.extend(query.kinds.iter().cloned().map(Value::Text));
+    }
+    if query.showing != 0 {
+        sql += " AND showing = ?";
+        values.push(Value::Integer(query.showing as i64));
+    }
+    sql += if query.newest_first {
+        " ORDER BY seq DESC LIMIT ?"
+    } else {
+        " ORDER BY seq LIMIT ?"
+    };
+    values.push(Value::Integer(query.limit.into()));
+    let mut stmt = conn.prepare(&sql)?;
+    let events = stmt
+        .query_map(params_from_iter(values), row_to_event)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(events)
+}
+
+const EVENT_COLUMNS: &str = "seq, id, producer, showing, kind, at_ms, body";
+
+fn row_to_event(row: &rusqlite::Row) -> rusqlite::Result<StoredEvent> {
+    Ok(StoredEvent {
+        seq: row.get(0)?,
+        showing: row.get::<_, Option<i64>>(3)?.map(|number| number as u64),
+        event: SurveyEvent {
+            id: row.get(1)?,
+            producer: row.get(2)?,
+            kind: row.get(4)?,
+            at_millis: row.get(5)?,
+            body_json: row.get(6)?,
+        },
+    })
+}
+
+/// The showings that `events` name, once each, in number order.
+fn named_showings(conn: &Connection, events: &[StoredEvent]) -> rusqlite::Result<Vec<ShowingRow>> {
+    let numbers: BTreeSet<u64> = events.iter().filter_map(|stored| stored.showing).collect();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS} FROM showing WHERE number = ?1"
+    ))?;
+    let mut rows = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        rows.extend(stmt.query_row([number as i64], row_to_showing).optional()?);
+    }
+    Ok(rows)
 }
 
 /// A number the meta holds as text; None when its key is absent.
@@ -1398,6 +1471,9 @@ fn open_connection(path: &Path, col_crt: TimestampSecs) -> Result<Connection, Op
     conn.busy_timeout(BUSY_TIMEOUT)?;
     // First, so that a newer store is refused before anything is written.
     migrate(&mut conn, MIGRATIONS)?;
+    // ReadSurveyEvents' time filter. Not a schema step: an index changes no
+    // table, and a build that predates it still opens the store.
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS event_at ON event (at_ms)")?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     conn.pragma_update(None, "synchronous", "normal")?;
     // Android has no /tmp folder, as in storage/sqlite.rs.

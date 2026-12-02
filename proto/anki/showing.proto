@@ -62,6 +62,14 @@ service ShowingService {
   // The events up to this seq are sealed: they are not given again.
   rpc MarkSurveyEventsSealed(MarkSurveyEventsSealedRequest)
       returns (generic.Empty);
+  // Stores events the app makes about no showing (a sitting's or a day's
+  // rating, a revision), loose, by the rules of AppendSurveyEvents. No store:
+  // stored is false, and nothing is stored.
+  rpc RecordSurveyEvents(RecordSurveyEventsRequest)
+      returns (RecordSurveyEventsResponse);
+  // The stored events, sealed or not, that match every filter given, with
+  // the showings they name. Reads only. No store: an empty page.
+  rpc ReadSurveyEvents(ReadSurveyEventsRequest) returns (SurveyEventPage);
 }
 
 // Implicitly includes any of the above methods that are not listed in the
@@ -257,10 +265,38 @@ message SurveyEventPage {
   repeated StoredSurveyEvent events = 1;
   // One per showing the events name, in number order.
   repeated SealedShowing showings = 2;
-  // The last event's seq; 0 when there is none.
+  // The largest seq in the page; 0 when there is none.
   int64 last_seq = 3;
 }
 
 message MarkSurveyEventsSealedRequest {
   int64 through_seq = 1;
+}
+
+message RecordSurveyEventsRequest {
+  repeated SurveyEvent events = 1;
+}
+
+message RecordSurveyEventsResponse {
+  // False without a store.
+  bool stored = 1;
+  // Event ids already stored with another body.
+  repeated string clashes = 2;
+}
+
+message ReadSurveyEventsRequest {
+  // Events whose seq is larger.
+  int64 after_seq = 1;
+  // Events at or after this time; 0: no bound.
+  int64 from_millis = 2;
+  // Events before this time; 0: no bound.
+  int64 to_millis = 3;
+  // Events of these kinds; empty: all.
+  repeated string kinds = 4;
+  // Events stored on this showing; 0: any, loose events included.
+  uint64 showing = 5;
+  // At most this many events; 0 or more than 900: 900.
+  uint32 limit = 6;
+  // The largest seqs first, instead of the smallest.
+  bool newest_first = 7;
 }

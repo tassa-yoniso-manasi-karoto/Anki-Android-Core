@@ -5,8 +5,10 @@
 //! showing as they come. UnsealedSurveyEvents gives the events the app has
 //! not sealed into a file yet, a page at a time, with the showings they
 //! name, and MarkSurveyEventsSealed moves the store's cursor past the ones
-//! it sealed: meta 'sealed_through', which never goes back. No event is ever
-//! deleted.
+//! it sealed: meta 'sealed_through', which never goes back. RecordSurveyEvents
+//! stores the app's own events, about no showing, loose; ReadSurveyEvents
+//! reads any stored events back, sealed or not, for the survey's screens and
+//! for Deckhand. No event is ever deleted.
 
 use anki_proto::showing as pb;
 
@@ -50,16 +52,44 @@ impl Collection {
         let Some(store) = self.showing_store() else {
             return Ok(pb::SurveyEventPage::default());
         };
-        let limit = match input.limit {
-            0 => PAGE_MAX,
-            limit => limit.min(PAGE_MAX),
+        let (events, rows) = store.unsealed(page_limit(input.limit))?;
+        Ok(event_page(events, &rows))
+    }
+
+    /// RecordSurveyEvents: the events are stored loose, with no showing, by
+    /// id, as AppendSurveyEvents stores them (no draft takes another's
+    /// place). They are then unsealed, with showing 0. No store: stored is
+    /// false, and nothing is stored. A store error goes back to the app.
+    pub(super) fn showing_record_survey_events(
+        &mut self,
+        input: pb::RecordSurveyEventsRequest,
+    ) -> Result<pb::RecordSurveyEventsResponse> {
+        let Some(store) = self.showing_store() else {
+            return Ok(pb::RecordSurveyEventsResponse::default());
         };
-        let (events, rows) = store.unsealed(limit)?;
-        Ok(pb::SurveyEventPage {
-            last_seq: events.last().map_or(0, |stored| stored.seq),
-            events: events.into_iter().map(stored_event).collect(),
-            showings: rows.iter().map(sealed_showing).collect(),
+        Ok(pb::RecordSurveyEventsResponse {
+            stored: true,
+            clashes: store.record(&input.events)?,
         })
+    }
+
+    /// ReadSurveyEvents: the stored events, sealed or not, that match every
+    /// filter given, at most `limit` (0 or more than 900: 900), in seq order
+    /// or the largest first, and the showings they name. Moves no mark and
+    /// no showing. No store: an empty page.
+    pub(super) fn showing_read_survey_events(
+        &mut self,
+        input: pb::ReadSurveyEventsRequest,
+    ) -> Result<pb::SurveyEventPage> {
+        let Some(store) = self.showing_store() else {
+            return Ok(pb::SurveyEventPage::default());
+        };
+        let query = pb::ReadSurveyEventsRequest {
+            limit: page_limit(input.limit),
+            ..input
+        };
+        let (events, rows) = store.read(&query)?;
+        Ok(event_page(events, &rows))
     }
 
     /// MarkSurveyEventsSealed: the events up to `through_seq` are sealed,
@@ -73,6 +103,24 @@ impl Collection {
             store.mark_sealed(input.through_seq)?;
         }
         Ok(())
+    }
+}
+
+/// A page's size: `limit`, but 900 when it is 0 or more than 900.
+fn page_limit(limit: u32) -> u32 {
+    match limit {
+        0 => PAGE_MAX,
+        limit => limit.min(PAGE_MAX),
+    }
+}
+
+/// A page of these events and the showings they name. Its last_seq is the
+/// largest seq in it.
+fn event_page(events: Vec<StoredEvent>, rows: &[ShowingRow]) -> pb::SurveyEventPage {
+    pb::SurveyEventPage {
+        last_seq: events.iter().map(|stored| stored.seq).max().unwrap_or(0),
+        events: events.into_iter().map(stored_event).collect(),
+        showings: rows.iter().map(sealed_showing).collect(),
     }
 }
 
