@@ -830,6 +830,22 @@ fn grade_shown(col: &mut Collection, showing: &pb::Showing, rating: Rating) -> R
     grade(col, showing.number, answer).map(|graded| RevlogId(graded.id))
 }
 
+/// As grade_shown, answered a millisecond after `undone` at the earliest. A
+/// review's id is its answer's time, and a voided showing keeps the id of
+/// the review its Undo took out (review_id is UNIQUE): an answer within the
+/// same millisecond as that one would take its id, and the store could not
+/// record it. A person cannot answer that fast; a test can.
+fn grade_shown_after(
+    col: &mut Collection,
+    showing: &pb::Showing,
+    rating: Rating,
+    undone: RevlogId,
+) -> Result<RevlogId> {
+    let at = TimestampMillis(TimestampMillis::now().0.max(undone.0 + 1));
+    let answer = answer_from(showing.queued.as_ref().unwrap(), rating, at);
+    grade(col, showing.number, answer).map(|graded| RevlogId(graded.id))
+}
+
 /// PassHelped, 3 seconds, with the plan "helped plan".
 fn pass_helped(col: &mut Collection, number: u64, rating: Rating) -> Result<pb::ShowingState> {
     ShowingService::pass_helped(
@@ -3392,7 +3408,7 @@ fn undo_voids_and_the_next_number_names_it() -> Result<()> {
             "{after}"
         );
         assert_eq!(pins(&col), (Some(new[0]), Some(new[0])), "{after}");
-        let regraded = grade_shown(&mut col, &again, Rating::Good)?;
+        let regraded = grade_shown_after(&mut col, &again, Rating::Good, review)?;
         assert_eq!(
             store.row(again.number)?.unwrap().review_id,
             Some(regraded),
@@ -3449,7 +3465,7 @@ fn a_refused_redo_leaves_the_history_whole() -> Result<()> {
     // The showing's answer, then an older step undone before the answer's.
     let again = expect_showing(current(&mut col)?);
     assert_eq!(again.number, showing.number);
-    grade_shown(&mut col, &again, Rating::Good)?;
+    let answered = grade_shown(&mut col, &again, Rating::Good)?;
     finish_survey(&mut col, showing.number, vec![]);
     col.bury_or_suspend_cards(&[new[3]], BuryOrSuspendMode::BuryUser)?;
     col.undo()?;
@@ -3471,7 +3487,7 @@ fn a_refused_redo_leaves_the_history_whole() -> Result<()> {
     // restore it.
     let reissued = expect_showing(current(&mut col)?);
     assert_eq!(reissued.replaces, showing.number);
-    grade_shown(&mut col, &reissued, Rating::Good)?;
+    grade_shown_after(&mut col, &reissued, Rating::Good, answered)?;
     finish_survey(&mut col, reissued.number, vec![]);
     let open = expect_showing(current(&mut col)?);
     col.storage.remove_card(new[0])?;
