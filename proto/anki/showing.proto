@@ -51,6 +51,17 @@ service ShowingService {
   rpc ShowingStatus(ShowingStatusRequest) returns (ShowingStatusResponse);
   // Copies the store to this path, rows still in its WAL included.
   rpc BackupStore(generic.String) returns (generic.Empty);
+  // Stores a page's events on a showing as they come, whatever its state,
+  // which stays as it is. Number 0, an unknown number, or no store:
+  // NOT_FOUND, and nothing is stored.
+  rpc AppendSurveyEvents(AppendSurveyEventsRequest)
+      returns (AppendSurveyEventsResponse);
+  // The events not sealed yet, oldest first, with the showings they name.
+  rpc UnsealedSurveyEvents(UnsealedSurveyEventsRequest)
+      returns (SurveyEventPage);
+  // The events up to this seq are sealed: they are not given again.
+  rpc MarkSurveyEventsSealed(MarkSurveyEventsSealedRequest)
+      returns (generic.Empty);
 }
 
 // Implicitly includes any of the above methods that are not listed in the
@@ -197,4 +208,59 @@ message ShowingStatusResponse {
   int64 open_root_deck_id = 4;
   Readiness readiness = 5;
   NotReady not_ready = 6;
+  // The store's seed: a random number other than 0, written when the store
+  // is created and never changed. 0 without a store.
+  uint64 seed = 7;
+}
+
+message AppendSurveyEventsRequest {
+  uint64 number = 1;
+  repeated SurveyEvent events = 2;
+}
+
+message AppendSurveyEventsResponse {
+  // The showing's state, which the events leave as it was.
+  ShowingState state = 1;
+  // Event ids already stored with another body.
+  repeated string clashes = 2;
+}
+
+message UnsealedSurveyEventsRequest {
+  // At most this many events; 0 or more than 900: 900.
+  uint32 limit = 1;
+}
+
+message StoredSurveyEvent {
+  // The order the events were stored in.
+  int64 seq = 1;
+  uint64 showing = 2;
+  SurveyEvent event = 3;
+}
+
+// A showing that stored events name, as the store holds it.
+message SealedShowing {
+  uint64 number = 1;
+  ShowingState state = 2;
+  int64 card_id = 3;
+  int64 note_id = 4;
+  // 0 for a helped pass, or with no review.
+  int64 review_id = 5;
+  // The button, the time taken and the answer's time: 0 when unanswered.
+  scheduler.CardAnswer.Rating button = 6;
+  uint32 milliseconds_taken = 7;
+  int64 answered_at_millis = 8;
+  bool helped = 9;
+  bool abandoned = 10;
+}
+
+message SurveyEventPage {
+  repeated StoredSurveyEvent events = 1;
+  // One per showing the events name, in number order.
+  repeated SealedShowing showings = 2;
+  // The last event's seq; 0 when there is none.
+  int64 last_seq = 3;
+}
+
+message MarkSurveyEventsSealedRequest {
+  int64 through_seq = 1;
 }

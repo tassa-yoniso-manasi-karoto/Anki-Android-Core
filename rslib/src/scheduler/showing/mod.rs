@@ -11,7 +11,8 @@
 //! numbers at issue is in wait.rs. What they need of Kuma's queue is in
 //! queue_access.rs, compiled inside scheduler::queue, and what they read of
 //! RWKV's offline layer in readiness.rs, compiled inside
-//! scheduler::rwkv::offline.
+//! scheduler::rwkv::offline. The survey's events, and their sealing, are in
+//! survey.rs.
 
 mod grade;
 mod pick;
@@ -19,6 +20,7 @@ mod read;
 mod recover;
 mod service;
 pub(crate) mod store;
+mod survey;
 #[cfg(test)]
 mod tests;
 mod ticket;

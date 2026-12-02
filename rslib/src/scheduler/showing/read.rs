@@ -79,11 +79,11 @@ impl Collection {
         Ok(queued.into())
     }
 
-    /// ShowingStatus: the current showing, the store's health, and the
-    /// deck's readiness (0: the current deck) as its last preparation of
-    /// today left it, with the wait while it is not ready. It builds no
-    /// queue and starts no preparation. Whether the deck is done stays with
-    /// the deck list's own counts.
+    /// ShowingStatus: the current showing, the store's health and its seed,
+    /// and the deck's readiness (0: the current deck) as its last
+    /// preparation of today left it, with the wait while it is not ready. It
+    /// builds no queue and starts no preparation. Whether the deck is done
+    /// stays with the deck list's own counts.
     pub(super) fn showing_read_status(
         &mut self,
         input: pb::ShowingStatusRequest,
@@ -117,6 +117,12 @@ impl Collection {
                 None,
                 &format!("{err:?}"),
             ),
+        }
+        match store.seed() {
+            Ok(seed) => status.seed = seed,
+            Err(err) => {
+                self.showing_journal(JournalKind::Error, "seed", None, None, &format!("{err:?}"))
+            }
         }
         let deck_id = match input.deck_id {
             0 => self.get_current_deck()?.id,

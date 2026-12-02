@@ -454,7 +454,7 @@ fn ending_of(reason: pb::EndReason) -> Ending {
 }
 
 /// None: no such showing.
-fn showing_state(state: Option<RowState>) -> pb::ShowingState {
+pub(super) fn showing_state(state: Option<RowState>) -> pb::ShowingState {
     match state {
         None => pb::ShowingState::NotFound,
         Some(RowState::Open) => pb::ShowingState::Open,

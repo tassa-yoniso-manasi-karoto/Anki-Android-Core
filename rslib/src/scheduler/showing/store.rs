@@ -16,9 +16,11 @@
 //! then the session, then the connection. Never hold the session or the
 //! connection across a call into Kuma's code.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -269,6 +271,15 @@ pub(crate) struct Finish {
     pub(crate) finished_at: Option<TimestampMillis>,
     /// The ids of events already stored with another content.
     pub(crate) clashes: Vec<String>,
+}
+
+/// An event as the store holds it, with its place in the order of storing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StoredEvent {
+    pub(crate) seq: i64,
+    /// The showing it is stored on.
+    pub(crate) showing: Option<u64>,
+    pub(crate) event: SurveyEvent,
 }
 
 /// A stored showing, with the columns the calls read.
@@ -853,6 +864,97 @@ impl Store {
         Ok(finish)
     }
 
+    /// AppendSurveyEvents, in one transaction: the events are stored on
+    /// showing `number` by `store_events`' rules, whatever its state, which
+    /// stays as it is. A draft whose id is stored already as a draft of this
+    /// showing is never a clash (`replace_draft`). Returns the showing's
+    /// state, None when there is no such showing (nothing is stored), and
+    /// the clashes.
+    pub(crate) fn append(
+        &self,
+        number: u64,
+        events: &[SurveyEvent],
+    ) -> Result<(Option<RowState>, Vec<String>)> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<String> = tx
+            .query_row(
+                "SELECT state FROM showing WHERE number = ?1",
+                [number as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(state) = found else {
+            return Ok((None, Vec::new()));
+        };
+        let state = RowState::parse(&state).ok_or_else(|| bad_value(0, "state", &state))?;
+        let mut clashes = Vec::new();
+        for event in events {
+            if !replace_draft(&tx, number, event)? {
+                clashes.extend(store_events(
+                    &tx,
+                    number,
+                    std::slice::from_ref(event),
+                    true,
+                )?);
+            }
+        }
+        tx.commit()?;
+        Ok((Some(state), clashes))
+    }
+
+    /// UnsealedSurveyEvents, in one read transaction: at most `limit` events
+    /// past meta 'sealed_through' (0 when absent), in seq order, and the
+    /// showings they name, in number order.
+    pub(crate) fn unsealed(&self, limit: u32) -> Result<(Vec<StoredEvent>, Vec<ShowingRow>)> {
+        let mut conn = lock(&self.conn);
+        // Deferred: a read transaction from its first statement, so that the
+        // events and their showings are read from one state of the store.
+        let tx = conn.transaction()?;
+        let events = unsealed_events(&tx, limit)?;
+        let numbers: BTreeSet<u64> = events.iter().filter_map(|stored| stored.showing).collect();
+        let mut rows = Vec::with_capacity(numbers.len());
+        for number in numbers {
+            let row = tx
+                .prepare_cached(&format!(
+                    "SELECT {ROW_COLUMNS} FROM showing WHERE number = ?1"
+                ))?
+                .query_row([number as i64], row_to_showing)
+                .optional()?;
+            rows.extend(row);
+        }
+        tx.commit()?;
+        Ok((events, rows))
+    }
+
+    /// MarkSurveyEventsSealed, in one transaction: meta 'sealed_through'
+    /// becomes `through`, but never goes back, and never past the last event
+    /// stored, so that a later event is never taken as sealed. Returns the
+    /// mark.
+    pub(crate) fn mark_sealed(&self, through: i64) -> Result<i64> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = meta_number::<i64>(&tx, "sealed_through")?.unwrap_or(0);
+        let last: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM event", [], |row| {
+            row.get(0)
+        })?;
+        let sealed = current.max(through.min(last));
+        if sealed > current {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('sealed_through', ?1)",
+                [sealed.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(sealed)
+    }
+
+    /// The store's seed, meta 'seed', written when it was opened first; 0
+    /// when it has none.
+    pub(crate) fn seed(&self) -> Result<u64> {
+        Ok(meta_number::<u64>(&lock(&self.conn), "seed")?.unwrap_or(0))
+    }
+
     /// Reconcile, first: the collection's creation stamp. When it is not the
     /// one the store saw last, the meta takes it, and the journal says so.
     /// It is not the collection's identity: it is day-rounded, and a day
@@ -1222,7 +1324,75 @@ fn store_events(
     Ok(clashes)
 }
 
-/// Opens the file, migrates it, sets WAL and writes the meta.
+/// A draft whose id is stored already as a draft of showing `number`: the
+/// stored one takes its body and time, and moves to the next seq, so that it
+/// is sealed again; unless the stored one is later, when nothing changes.
+/// Either way it is no clash. False when the event is no such draft, for
+/// `store_events` to store.
+fn replace_draft(conn: &Connection, number: u64, event: &SurveyEvent) -> rusqlite::Result<bool> {
+    if event.kind != "draft" {
+        return Ok(false);
+    }
+    let stored: Option<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT seq, at_ms FROM event WHERE id = ?1 AND kind = 'draft' AND showing = ?2",
+        )?
+        .query_row(params![event.id, number as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    let Some((seq, at_ms)) = stored else {
+        return Ok(false);
+    };
+    if at_ms <= event.at_millis {
+        conn.prepare_cached(
+            "UPDATE event SET body = ?2, at_ms = ?3, seq = (SELECT max(seq) FROM event) + 1
+             WHERE seq = ?1",
+        )?
+        .execute(params![seq, event.body_json, event.at_millis])?;
+    }
+    Ok(true)
+}
+
+/// At most `limit` events past meta 'sealed_through' (0 when absent), in seq
+/// order.
+fn unsealed_events(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<StoredEvent>> {
+    let sealed = meta_number::<i64>(conn, "sealed_through")?.unwrap_or(0);
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, id, producer, showing, kind, at_ms, body FROM event
+         WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+    )?;
+    let events = stmt
+        .query_map(params![sealed, limit], |row| {
+            Ok(StoredEvent {
+                seq: row.get(0)?,
+                showing: row.get::<_, Option<i64>>(3)?.map(|number| number as u64),
+                event: SurveyEvent {
+                    id: row.get(1)?,
+                    producer: row.get(2)?,
+                    kind: row.get(4)?,
+                    at_millis: row.get(5)?,
+                    body_json: row.get(6)?,
+                },
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(events)
+}
+
+/// A number the meta holds as text; None when its key is absent.
+fn meta_number<T: FromStr>(conn: &Connection, key: &str) -> rusqlite::Result<Option<T>> {
+    let value: Option<String> = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+        .query_row([key], |row| row.get(0))
+        .optional()?;
+    value
+        .map(|value| value.parse().map_err(|_| bad_value(1, key, &value)))
+        .transpose()
+}
+
+/// Opens the file, migrates it, sets WAL and writes the meta: each key once,
+/// so that a store made before the seed gets it at its next open.
 fn open_connection(path: &Path, col_crt: TimestampSecs) -> Result<Connection, Opening> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -1235,10 +1405,19 @@ fn open_connection(path: &Path, col_crt: TimestampSecs) -> Result<Connection, Op
     conn.pragma_update(None, "temp_store", "memory")?;
     conn.execute(
         "INSERT OR IGNORE INTO meta (key, value)
-         VALUES ('created_at', ?1), ('col_crt', ?2)",
-        params![TimestampMillis::now().0.to_string(), col_crt.0.to_string()],
+         VALUES ('created_at', ?1), ('col_crt', ?2), ('seed', ?3)",
+        params![
+            TimestampMillis::now().0.to_string(),
+            col_crt.0.to_string(),
+            new_seed().to_string()
+        ],
     )?;
     Ok(conn)
+}
+
+/// A random seed, never 0: the survey takes 0 for no seed.
+fn new_seed() -> u64 {
+    rand::random::<u64>().max(1)
 }
 
 /// Applies the steps the store lacks, each in one transaction with its

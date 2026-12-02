@@ -196,7 +196,7 @@ fn store_is_created_at_the_current_version() -> Result<()> {
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         assert_eq!(mode, "wal");
         for table in ["meta", "showing", "event", "journal"] {
-            assert_eq!(count(&conn, table), if table == "meta" { 2 } else { 0 });
+            assert_eq!(count(&conn, table), if table == "meta" { 3 } else { 0 });
         }
         assert_eq!(
             meta(&conn, "col_crt"),
@@ -457,7 +457,7 @@ fn backup_holds_every_row() -> Result<()> {
         assert_eq!(count(&copy, "showing"), 20);
         assert_eq!(count(&copy, "event"), 1);
         assert_eq!(count(&copy, "journal"), 1);
-        assert_eq!(count(&copy, "meta"), 2);
+        assert_eq!(count(&copy, "meta"), 3);
         assert_eq!(user_version(&copy), MIGRATIONS.len() as i64);
     }
 
@@ -4249,5 +4249,515 @@ fn previewing_another_scored_deck_keeps_the_showing() -> Result<()> {
     let again = expect_showing(current(&mut col)?);
     assert_eq!((again.number, served(&again)), (showing.number, card));
     assert_eq!(pins(&col), (Some(card), Some(card)));
+    Ok(())
+}
+
+// The survey's events: AppendSurveyEvents, UnsealedSurveyEvents and
+// MarkSurveyEventsSealed; and the store's seed.
+
+fn append(
+    col: &mut Collection,
+    number: u64,
+    events: Vec<pb::SurveyEvent>,
+) -> Result<pb::AppendSurveyEventsResponse> {
+    ShowingService::append_survey_events(col, pb::AppendSurveyEventsRequest { number, events })
+}
+
+/// AppendSurveyEvents, which must find the showing and store the events
+/// with no clash.
+fn append_events(col: &mut Collection, number: u64, events: Vec<pb::SurveyEvent>) {
+    let response = append(col, number, events).unwrap();
+    assert_ne!(response.state(), pb::ShowingState::NotFound);
+    assert!(response.clashes.is_empty(), "{:?}", response.clashes);
+}
+
+fn unsealed(col: &mut Collection, limit: u32) -> Result<pb::SurveyEventPage> {
+    ShowingService::unsealed_survey_events(col, pb::UnsealedSurveyEventsRequest { limit })
+}
+
+fn mark_sealed(col: &mut Collection, through_seq: i64) -> Result<()> {
+    ShowingService::mark_survey_events_sealed(
+        col,
+        pb::MarkSurveyEventsSealedRequest { through_seq },
+    )
+}
+
+/// An event from the page, sent at `at`.
+fn page_event(id: &str, kind: &str, at: i64, body: &str) -> pb::SurveyEvent {
+    pb::SurveyEvent {
+        id: id.to_string(),
+        producer: "page".to_string(),
+        kind: kind.to_string(),
+        at_millis: at,
+        body_json: body.to_string(),
+    }
+}
+
+/// The events stored, in seq order, as "seq/id/showing/at/body".
+fn stored_events(store: &Store) -> Vec<String> {
+    let conn = lock(&store.conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq || '/' || id || '/' || showing || '/' || at_ms || '/' || body
+             FROM event ORDER BY seq",
+        )
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// A page's events as seq, showing and id.
+fn page_events(page: &pb::SurveyEventPage) -> Vec<(i64, u64, String)> {
+    page.events
+        .iter()
+        .map(|stored| {
+            let id = stored.event.as_ref().unwrap().id.clone();
+            (stored.seq, stored.showing, id)
+        })
+        .collect()
+}
+
+/// AppendSurveyEvents stores the events on their showing whatever its
+/// state, which stays as it is, and gives that state: a late event is kept
+/// too. The same events sent again change nothing.
+#[test]
+fn appended_events_are_stored_on_any_showing_and_leave_its_state() -> Result<()> {
+    let (mut col, _dir) = open_with_store("append-states");
+    let store = col.showing_store().unwrap();
+    let states = [
+        ("open", pb::ShowingState::Open),
+        ("waiting", pb::ShowingState::Waiting),
+        ("finished", pb::ShowingState::Finished),
+        ("ended", pb::ShowingState::Ended),
+        ("voided", pb::ShowingState::Voided),
+        ("lost", pb::ShowingState::Lost),
+    ];
+    let mut expected = Vec::new();
+    for (card_id, (state, given)) in (1..).zip(states) {
+        let number = insert_showing(&store, card_id, state) as u64;
+        let row = store.row(number)?.unwrap();
+        let events = vec![
+            page_event(&format!("{state}-q"), "q", 10, r#"{"t":"q"}"#),
+            page_event(&format!("{state}-size"), "size", 11, r#"{"t":"size"}"#),
+        ];
+        let response = append(&mut col, number, events.clone())?;
+        assert_eq!(
+            (response.state(), response.clashes.len()),
+            (given, 0),
+            "{state}"
+        );
+        assert_eq!(append(&mut col, number, events)?, response, "{state}");
+        assert_eq!(store.row(number)?.unwrap(), row, "{state}");
+        expected.push(format!(
+            "{}/{state}-q/{number}/10/{{\"t\":\"q\"}}",
+            2 * card_id - 1
+        ));
+        expected.push(format!(
+            "{}/{state}-size/{number}/11/{{\"t\":\"size\"}}",
+            2 * card_id
+        ));
+    }
+    assert_eq!(stored_events(&store), expected);
+    assert!(journal(&store).is_empty(), "{:?}", journal(&store));
+    Ok(())
+}
+
+/// AppendSurveyEvents with number 0, a number the store does not hold, or
+/// no store: NOT_FOUND, and nothing is stored.
+#[test]
+fn appended_events_without_their_showing_are_not_stored() -> Result<()> {
+    let (mut col, _dir) = open_with_store("append-not-found");
+    let store = col.showing_store().unwrap();
+    insert_showing(&store, 1, "finished");
+    for number in [0, 2, 99] {
+        let response = append(&mut col, number, vec![page_event("e1", "q", 10, "{}")])?;
+        assert_eq!(
+            (response.state(), response.clashes.len()),
+            (pb::ShowingState::NotFound, 0),
+            "{number}"
+        );
+    }
+    assert_eq!(count(&lock(&store.conn), "event"), 0);
+    assert!(journal(&store).is_empty(), "{:?}", journal(&store));
+
+    let mut in_memory = Collection::new();
+    let response = append(&mut in_memory, 1, vec![page_event("e1", "q", 10, "{}")])?;
+    assert_eq!(response.state(), pb::ShowingState::NotFound);
+    Ok(())
+}
+
+/// An appended id stored already with another content keeps the first: it
+/// is given back as a clash, and journaled, as by FinishSurvey. The same
+/// content on another showing is a clash too.
+#[test]
+fn an_appended_clash_is_returned_and_journaled() -> Result<()> {
+    let (mut col, _dir) = open_with_store("append-clash");
+    let store = col.showing_store().unwrap();
+    let first = insert_showing(&store, 1, "finished") as u64;
+    let second = insert_showing(&store, 2, "waiting") as u64;
+    append_events(
+        &mut col,
+        first,
+        vec![page_event("e1", "q", 10, r#"{"a":1}"#)],
+    );
+
+    let events = vec![
+        page_event("e1", "q", 10, r#"{"a":2}"#),
+        page_event("e2", "a", 20, "{}"),
+    ];
+    let response = append(&mut col, first, events)?;
+    assert_eq!(response.state(), pb::ShowingState::Finished);
+    assert_eq!(response.clashes, vec!["e1".to_string()]);
+    let response = append(
+        &mut col,
+        second,
+        vec![page_event("e1", "q", 10, r#"{"a":1}"#)],
+    )?;
+    assert_eq!(response.state(), pb::ShowingState::Waiting);
+    assert_eq!(response.clashes, vec!["e1".to_string()]);
+    assert_eq!(
+        stored_events(&store),
+        [
+            format!(r#"1/e1/{first}/10/{{"a":1}}"#),
+            format!("2/e2/{first}/20/{{}}")
+        ]
+    );
+    let clash = |number: u64| {
+        (
+            "error".to_string(),
+            "event_clash".to_string(),
+            Some(number as i64),
+            None,
+            "e1".to_string(),
+        )
+    };
+    assert_eq!(journal(&store), vec![clash(first), clash(second)]);
+    Ok(())
+}
+
+/// A sheet's draft is stored under the sheet's one id. A newer draft, or one
+/// sent at the same time, takes the stored one's place: its body, its time,
+/// and the next seq, so that the sheet's last state is sealed again. An
+/// older one changes nothing. Neither is a clash. The id as a draft of
+/// another showing, or as another kind, is one.
+#[test]
+fn a_newer_draft_replaces_the_stored_one_at_the_next_seq() -> Result<()> {
+    let (mut col, _dir) = open_with_store("append-draft");
+    let store = col.showing_store().unwrap();
+    let number = insert_showing(&store, 1, "waiting") as u64;
+    let other = insert_showing(&store, 2, "finished") as u64;
+    let draft = |at: i64, body: &str| page_event("s1-k0-draft", "draft", at, body);
+    let events = vec![draft(100, "v1"), page_event("q", "q", 90, "{}")];
+    append_events(&mut col, number, events);
+
+    let response = append(&mut col, number, vec![draft(200, "v2")])?;
+    assert_eq!(
+        (response.state(), response.clashes.len()),
+        (pb::ShowingState::Waiting, 0)
+    );
+    let stored = [
+        format!("2/q/{number}/90/{{}}"),
+        format!("3/s1-k0-draft/{number}/200/v2"),
+    ];
+    assert_eq!(stored_events(&store), stored);
+    assert!(append(&mut col, number, vec![draft(150, "v0")])?
+        .clashes
+        .is_empty());
+    assert_eq!(stored_events(&store), stored);
+    append_events(&mut col, number, vec![draft(200, "v3")]);
+    let stored = [
+        format!("2/q/{number}/90/{{}}"),
+        format!("4/s1-k0-draft/{number}/200/v3"),
+    ];
+    assert_eq!(stored_events(&store), stored);
+    assert!(journal(&store).is_empty(), "{:?}", journal(&store));
+
+    let response = append(&mut col, other, vec![draft(300, "v4")])?;
+    assert_eq!(response.clashes, vec!["s1-k0-draft".to_string()]);
+    let response = append(&mut col, number, vec![page_event("q", "draft", 300, "v4")])?;
+    assert_eq!(response.clashes, vec!["q".to_string()]);
+    assert_eq!(stored_events(&store), stored);
+    assert_eq!(codes(&store), ["error/event_clash", "error/event_clash"]);
+
+    // Sealed, then drawn again: the newer draft is given again.
+    mark_sealed(&mut col, 4)?;
+    assert!(unsealed(&mut col, 0)?.events.is_empty());
+    append_events(&mut col, number, vec![draft(400, "v5")]);
+    assert_eq!(
+        page_events(&unsealed(&mut col, 0)?),
+        vec![(5, number, "s1-k0-draft".to_string())]
+    );
+    Ok(())
+}
+
+/// UnsealedSurveyEvents gives the events in the order they were stored,
+/// each with its showing, and the showings they name, in number order: a
+/// graded one with its review, button and times; a helped pass with no
+/// review, abandoned; one that ended with no answer, with zeros. Its
+/// last_seq is its last event's.
+#[test]
+fn unsealed_events_come_in_seq_order_with_their_showings() -> Result<()> {
+    let (mut col, _dir) = open_with_store("unsealed");
+    let new = new_cards(&mut col, 3);
+    let store = col.showing_store().unwrap();
+
+    let graded = expect_showing(current(&mut col)?);
+    let answer = answer_to(&graded, Rating::Hard);
+    let review = grade(&mut col, graded.number, answer.clone())?.id;
+    append_events(
+        &mut col,
+        graded.number,
+        vec![page_event("g-a", "a", 10, "{}")],
+    );
+    finish_survey(&mut col, graded.number, vec![event("g-prompt", "{}")]);
+
+    pick_next(&mut col, new[1], true);
+    let helped = expect_showing(current(&mut col)?);
+    pass_good(&mut col, helped.number);
+    append_events(
+        &mut col,
+        helped.number,
+        vec![page_event("h-a", "a", 20, "{}")],
+    );
+    let abandoned = ShowingService::finish_survey(
+        &mut col,
+        pb::FinishSurveyRequest {
+            number: helped.number,
+            events: vec![],
+            abandoned: true,
+        },
+    )?;
+    assert_eq!(abandoned.state(), pb::ShowingState::Finished);
+    let helped_at = store.row(helped.number)?.unwrap().answered_at.unwrap().0;
+
+    let ended = expect_showing(current(&mut col)?);
+    assert_eq!(
+        end(&mut col, ended.number, pb::EndReason::Left, "")?,
+        pb::ShowingState::Ended
+    );
+    let late = page_event("e-overlay", "overlay", 30, r#"{"ended":"card"}"#);
+    append_events(&mut col, ended.number, vec![late.clone()]);
+    // As a grade started with no room for its receipt, and never saved,
+    // leaves a showing that then ends: a button, and no answer.
+    lock(&store.conn).execute(
+        "UPDATE showing SET grade_started = ?1, button = 2, receipt = 0 WHERE number = ?2",
+        params![TimestampMillis::now(), ended.number as i64],
+    )?;
+
+    let page = unsealed(&mut col, 0)?;
+    assert_eq!(
+        page_events(&page),
+        vec![
+            (1, graded.number, "g-a".to_string()),
+            (2, graded.number, "g-prompt".to_string()),
+            (3, helped.number, "h-a".to_string()),
+            (4, ended.number, "e-overlay".to_string()),
+        ]
+    );
+    assert_eq!(page.events[1].event, Some(event("g-prompt", "{}")));
+    assert_eq!(page.events[3].event, Some(late));
+    assert_eq!(page.last_seq, 4);
+    let note_of = |card_id: CardId| col.storage.get_card(card_id).unwrap().unwrap().note_id.0;
+    assert_eq!(
+        page.showings,
+        vec![
+            pb::SealedShowing {
+                number: graded.number,
+                state: pb::ShowingState::Finished as i32,
+                card_id: served(&graded).0,
+                note_id: note_of(served(&graded)),
+                review_id: review,
+                button: Rating::Hard as i32,
+                milliseconds_taken: 4_000,
+                answered_at_millis: answer.answered_at_millis,
+                helped: false,
+                abandoned: false,
+            },
+            pb::SealedShowing {
+                number: helped.number,
+                state: pb::ShowingState::Finished as i32,
+                card_id: new[1].0,
+                note_id: note_of(new[1]),
+                review_id: 0,
+                button: Rating::Good as i32,
+                milliseconds_taken: 3_000,
+                answered_at_millis: helped_at,
+                helped: true,
+                abandoned: true,
+            },
+            pb::SealedShowing {
+                number: ended.number,
+                state: pb::ShowingState::Ended as i32,
+                card_id: served(&ended).0,
+                note_id: note_of(served(&ended)),
+                ..Default::default()
+            },
+        ]
+    );
+    Ok(())
+}
+
+/// A page holds at most 900 events, the oldest first, also when the limit
+/// asked for is 0 or more than 900; a smaller limit is kept.
+#[test]
+fn an_unsealed_page_holds_at_most_900_events() -> Result<()> {
+    let (mut col, _dir) = open_with_store("unsealed-limit");
+    let store = col.showing_store().unwrap();
+    let number = insert_showing(&store, 1, "finished") as u64;
+    let events = (1..=905)
+        .map(|seq| page_event(&format!("e{seq}"), "q", seq, "{}"))
+        .collect();
+    append_events(&mut col, number, events);
+    for limit in [0, 900, 1000, u32::MAX] {
+        let page = unsealed(&mut col, limit)?;
+        let seqs: Vec<i64> = page.events.iter().map(|stored| stored.seq).collect();
+        assert_eq!(seqs, (1..=900).collect::<Vec<_>>(), "{limit}");
+        assert_eq!(
+            (page.last_seq, page.showings.len(), page.showings[0].number),
+            (900, 1, number),
+            "{limit}"
+        );
+    }
+    let page = unsealed(&mut col, 5)?;
+    let first: Vec<_> = (1..=5)
+        .map(|seq| (seq, number, format!("e{seq}")))
+        .collect();
+    assert_eq!((page_events(&page), page.last_seq), (first, 5));
+    Ok(())
+}
+
+/// MarkSurveyEventsSealed: the next pages give only the later events. A
+/// lower mark changes nothing. A mark past the last event stops at it, so
+/// that a later event is still given; before any event it stops at 0. The
+/// mark survives a restart.
+#[test]
+fn the_sealed_mark_never_goes_back_and_survives_a_restart() -> Result<()> {
+    let (mut col, dir) = open_with_store("sealed-mark");
+    let store = col.showing_store().unwrap();
+    let number = insert_showing(&store, 1, "finished") as u64;
+    let seqs = |col: &mut Collection| -> Vec<i64> {
+        let page = unsealed(col, 0).unwrap();
+        page.events.iter().map(|stored| stored.seq).collect()
+    };
+    mark_sealed(&mut col, 10)?;
+    assert_eq!(count(&lock(&store.conn), "meta"), 3);
+    let events = (1..=5)
+        .map(|seq| page_event(&format!("e{seq}"), "q", seq, "{}"))
+        .collect();
+    append_events(&mut col, number, events);
+    assert_eq!(seqs(&mut col), [1, 2, 3, 4, 5]);
+
+    mark_sealed(&mut col, 2)?;
+    assert_eq!(seqs(&mut col), [3, 4, 5]);
+    for lower in [1, 0, -5] {
+        mark_sealed(&mut col, lower)?;
+        assert_eq!(seqs(&mut col), [3, 4, 5], "{lower}");
+    }
+    assert_eq!(meta(&lock(&store.conn), "sealed_through"), "2");
+
+    mark_sealed(&mut col, 100)?;
+    assert_eq!(meta(&lock(&store.conn), "sealed_through"), "5");
+    let page = unsealed(&mut col, 0)?;
+    assert_eq!(
+        (page.events.len(), page.showings.len(), page.last_seq),
+        (0, 0, 0)
+    );
+    append_events(&mut col, number, vec![page_event("e6", "q", 6, "{}")]);
+    assert_eq!(seqs(&mut col), [6]);
+
+    drop(store);
+    let mut col = restart(col, &dir);
+    assert_eq!(seqs(&mut col), [6]);
+    mark_sealed(&mut col, 6)?;
+    assert!(seqs(&mut col).is_empty());
+    Ok(())
+}
+
+/// The store's seed: written when the store is made, other than 0, given
+/// by ShowingStatus, the same after a restart; another store has another.
+/// A store made before the seed gets one at its next open, and keeps it.
+#[test]
+fn the_seed_is_kept_through_restarts_and_differs_between_stores() -> Result<()> {
+    let (mut col, dir) = open_with_store("seed");
+    let seed = status(&mut col, DeckId(1))?.seed;
+    assert_ne!(seed, 0);
+    let store = col.showing_store().unwrap();
+    assert_eq!(meta(&lock(&store.conn), "seed"), seed.to_string());
+    drop(store);
+    let mut col = restart(col, &dir);
+    assert_eq!(status(&mut col, DeckId(1))?.seed, seed);
+
+    let (mut other, _other_dir) = open_with_store("seed-other");
+    assert_ne!(status(&mut other, DeckId(1))?.seed, seed);
+
+    // A store from before the seed.
+    let store = col.showing_store().unwrap();
+    lock(&store.conn).execute("DELETE FROM meta WHERE key = 'seed'", [])?;
+    assert_eq!(status(&mut col, DeckId(1))?.seed, 0);
+    drop(store);
+    let mut col = restart(col, &dir);
+    let given = status(&mut col, DeckId(1))?.seed;
+    assert_ne!(given, 0);
+    let mut col = restart(col, &dir);
+    assert_eq!(status(&mut col, DeckId(1))?.seed, given);
+    Ok(())
+}
+
+/// With no store: an empty page, a mark that does nothing, and seed 0.
+#[test]
+fn without_a_store_the_page_is_empty_and_the_seed_0() -> Result<()> {
+    let mut col = Collection::new();
+    assert_eq!(unsealed(&mut col, 0)?, pb::SurveyEventPage::default());
+    mark_sealed(&mut col, 5)?;
+    assert_eq!(status(&mut col, DeckId(1))?.seed, 0);
+    Ok(())
+}
+
+/// AppendSurveyEvents, UnsealedSurveyEvents, MarkSurveyEventsSealed and the
+/// seed's read leave the open showing, Kuma's pins, the collection and Undo
+/// as they were; the next CurrentShowing draws the same showing.
+#[test]
+fn the_event_calls_move_no_showing() -> Result<()> {
+    let (mut col, _dir) = open_with_store("events-move-nothing");
+    new_cards(&mut col, 3);
+    let store = col.showing_store().unwrap();
+    let finished = insert_showing(&store, 99, "finished") as u64;
+    // An open showing whose card is not Kuma's next.
+    let outside = CardAdder::new().due_dates(["7"]).add(&mut col)[0].id;
+    pick_next(&mut col, outside, false);
+    let showing = expect_showing(current(&mut col)?);
+    let row = store.row(showing.number)?.unwrap();
+    assert_eq!(pins(&col), (Some(outside), Some(outside)));
+    let changed = col.storage.get_collection_timestamps()?.collection_change;
+    let undo = (col.undo_status().last_step, col.can_undo().cloned());
+
+    let response = append(
+        &mut col,
+        showing.number,
+        vec![page_event("q", "q", 10, "{}")],
+    )?;
+    assert_eq!(response.state(), pb::ShowingState::Open);
+    append_events(
+        &mut col,
+        finished,
+        vec![page_event("late", "overlay", 20, "{}")],
+    );
+    let page = unsealed(&mut col, 0)?;
+    assert_eq!(page.events.len(), 2);
+    mark_sealed(&mut col, page.last_seq)?;
+    assert_ne!(status(&mut col, DeckId(1))?.seed, 0);
+
+    assert_eq!(pins(&col), (Some(outside), Some(outside)));
+    assert_eq!(store.row(showing.number)?.unwrap(), row);
+    assert_eq!(current_rows(&store), 1);
+    assert_eq!(
+        col.storage.get_collection_timestamps()?.collection_change,
+        changed
+    );
+    assert_eq!((col.undo_status().last_step, col.can_undo().cloned()), undo);
+    let again = expect_showing(current(&mut col)?);
+    assert_eq!((again.number, served(&again)), (showing.number, outside));
     Ok(())
 }

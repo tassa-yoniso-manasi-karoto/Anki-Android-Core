@@ -66,6 +66,27 @@ impl crate::services::ShowingService for Collection {
         }
         store.backup(dest)
     }
+
+    fn append_survey_events(
+        &mut self,
+        input: pb::AppendSurveyEventsRequest,
+    ) -> Result<pb::AppendSurveyEventsResponse> {
+        self.showing_append_survey_events(input)
+    }
+
+    fn unsealed_survey_events(
+        &mut self,
+        input: pb::UnsealedSurveyEventsRequest,
+    ) -> Result<pb::SurveyEventPage> {
+        self.showing_unsealed_survey_events(input)
+    }
+
+    fn mark_survey_events_sealed(
+        &mut self,
+        input: pb::MarkSurveyEventsSealedRequest,
+    ) -> Result<()> {
+        self.showing_mark_survey_events_sealed(input)
+    }
 }
 
 impl Collection {
